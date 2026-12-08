@@ -91,7 +91,7 @@ static const wchar_t* GetModeDescText(uint32_t mode) {
         case MODE_32F_LINEAR_HDR:
             return L"保留全部 HLG 高光余量（>1.0 线性场景光），附带线性 BT.2020 ICC，进 PS 为 RGB/32* HDR 文档。";
         case MODE_16U_TONEMAPPED:
-            return L"自动柔和压缩高光至 sRGB 亮度曲线并保留 BT.2020 广色域，进 PS 为 RGB/16*（内存减半、兼容全滤镜）。";
+            return L"按标准 BT.2100 保色相肩部压缩至 sRGB 亮度曲线并保留 BT.2020 广色域，进 PS 为 RGB/16*（内存减半、兼容全滤镜）。";
         default:
             return L"直接按 16 位无损传出原始 10-bit 编码信号（不做 HLG 映射），供专业 LUT 或自定义曲线使用。";
     }

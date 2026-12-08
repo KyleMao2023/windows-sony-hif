@@ -12,7 +12,7 @@
 ## 技术设计与色彩管线
 
 - **格式匹配与优先级**：向 WIC `BitmapDecoders` 注册 `.hif`、`.heic`、`.heif` 后缀及 ISO BMFF `ftyp` 模式匹配（`ArbitrationPriority = 10`），同时严格排除 `avif`/`avis` 品牌，不抢占系统或第三方 AVIF 解码。
-- **高色准像素管线**：内部以 16-bit / `f32` 高精度解码；对 HLG 照片执行 **BT.2408 线性逆变换 → Reinhard HDR→SDR 色调映射（`GAIN=4.8`）→ BT.2020 至 Display P3 色域转换**，并通过零均值 **4×4 Bayer 有序抖动**量化至 `32bppBGRA`，消除 8-bit 蓝天断层。
+- **高色准像素管线**：内部以 16-bit / `f32` 高精度解码；对 HLG 照片执行 **中性标准 ITU-R BT.2100/BT.2408 HLG OOTF（`gamma=1.05`，漫反射白 `0.75 → 1.00`）→ BT.2020 至 Display P3 色域转换 → 高于 `0.70` 的保色相 C1 指数肩部压缩**，并通过零均值 **4×4 Bayer 有序抖动**量化至 `32bppBGRA`，消除 8-bit 蓝天断层。
 - **标准 ICC v4 嵌入**：内嵌通过 Windows WCS/D2D 校验的 **Display P3 ICC v4** 描述文件（完整 `desc`、`text`、`para` sRGB TRC 标签）。
 - **元数据与方向**：解析 `Exif` 块中的方向（Orientation）并通过 `IWICMetadataQueryReader` 暴露给系统，保证竖拍照片在资源管理器与照片应用中自动摆正。
 
@@ -20,9 +20,9 @@
 
 安装完成后，对 `.hif` / `.heif` / `.heic` 文件右键（Windows 11 默认菜单下在 **「显示更多选项」** 或直接 **`Shift + 右键`**），即可看到 **「导出为 sRGB JPG」** 级联子菜单，内置 **2 × 3 = 6** 个预设：
 
-- **Reinhard - 原图 (100%)** → `<原名>_reinhard.jpg`（自然通透、暗部细节丰富）
-- **Reinhard - 50%** → `<原名>_reinhard_50.jpg`
-- **Reinhard - 25%** → `<原名>_reinhard_25.jpg`（适合发微信/即时分享）
+- **BT.2100 - 原图 (100%)** → `<原名>_bt2100.jpg`（标准保色相还原、暗部细节自然）
+- **BT.2100 - 50%** → `<原名>_bt2100_50.jpg`
+- **BT.2100 - 25%** → `<原名>_bt2100_25.jpg`（适合发微信/即时分享）
 - **ACES Filmic - 原图 (100%)** → `<原名>_aces.jpg`（电影感 S 曲线、对比更扎实）
 - **ACES Filmic - 50%** → `<原名>_aces_50.jpg`
 - **ACES Filmic - 25%** → `<原名>_aces_25.jpg`
@@ -74,6 +74,6 @@
 
 ### 常见二次开发入口
 
-- **Tone Mapping 曲线与输出色域**：`rust-heif-dec/src/lib.rs`（`heif_wic_decode_ex` 支持 Reinhard / ACES Filmic 及 Display P3 / sRGB）。
+- **Tone Mapping 曲线与输出色域**：`rust-heif-dec/src/lib.rs`（`heif_wic_decode_ex` 支持标准 BT.2100 / ACES Filmic 及 Display P3 / sRGB）。
 - **右键导出预设与缩放/画质**：`heif_export.cpp`（默认 JPEG 质量 `0.92f`、菜单注册逻辑 `RegisterContextMenu`）。
 - **接管的后缀与优先级**：`heif_wic.cpp`（`DllRegisterServer` 注册表项与 `QueryCapability`）。

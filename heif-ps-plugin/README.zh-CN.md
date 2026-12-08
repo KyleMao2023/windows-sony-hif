@@ -14,7 +14,7 @@
 - **只接管 `.HIF`**：`PiPLs.json` 仅注册 `ReadExtensions: ["HIF "]`，不干预普通的 `.heic` / `.heif` 工作流；将 `.HIF` 直接“打开”或拖入 Photoshop 即可触发本插件。
 - **交互式导入选项弹窗（`IDD_HIF_OPTIONS`）**：每次打开可自由选择三种色彩管线：
   1. **32-bit 浮点线性 HDR（`RGB/32*`）** *(推荐用于 HLG 后期)*：严格执行 **ITU-R BT.2408 HLG OOTF**（漫反射白 `= 1.0`，峰值 `1000/203 ≈ 4.926`），附带 **BT.2020 线性 ICC**，完整保留高光动态范围以供 HDR 调色与曝光调整。
-  2. **16-bit 整数色调映射版（`RGB/16*`）**：经 Reinhard HDR→SDR 平滑压暗高光后输出，附带 **BT.2020 (sRGB TRC)** ICC，打开即呈现自然影调。
+  2. **16-bit 整数色调映射版（`RGB/16*`）**：经标准保色相 **ITU-R BT.2100/BT.2408**（`gamma=1.05`，漫反射白 `0.75 → 1.00`，高于 `0.70` 平滑指数肩部压缩）映射后输出，附带 **BT.2020 (sRGB TRC)** ICC，打开即呈现自然原片影调。
   3. **16-bit 整数原始信号版（`RGB/16*`）**：仅做纯 HLG 逆 OETF 还原线性场景光（不叠加 OOTF 系统伽马），方便套用自定义 LUT。
 - **完整 EXIF / XMP 与方向处理**：直接从 `.HIF` 容器提取原始 EXIF 与 XMP 写入 Photoshop 文档属性（`propEXIFData`、`propXMP`），在解码阶段完成像素级物理旋转并将 EXIF Orientation 标签归位为 `1`，避免二次旋转。
 

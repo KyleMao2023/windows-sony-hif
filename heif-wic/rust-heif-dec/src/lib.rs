@@ -61,6 +61,16 @@ fn pq_eotf_sdr_norm(v: f32) -> f32 {
     y * (10000.0 / 203.0)
 }
 
+// Neutral desktop ITU-R BT.2100 / BT.2408 HLG viewing parameters:
+// gamma=1.05 (ambient desktop display without artificial vivid boost),
+// diffuse white (HLG 0.75, E=0.26496256) maps to 1.00 linear SDR white,
+// C1-smooth peak-channel exponential shoulder above 0.70 preserves exact hue.
+const HLG_OOTF_GAMMA: f32 = 1.05;
+const HLG_WHITE_TARGET: f32 = 1.00;
+const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
+const BT2100_SHOULDER_KNEE: f32 = 0.70;
+const BT2100_SHOULDER_HEAD: f32 = 1.0 - BT2100_SHOULDER_KNEE;
+
 fn hlg_lut() -> &'static [f32] {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -70,7 +80,27 @@ fn hlg_lut() -> &'static [f32] {
     })
 }
 
-pub const HEIF_TONEMAP_REINHARD: u32 = 0;
+fn hlg_ootf_gain_lut() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let hdr_scale = HLG_WHITE_TARGET / HLG_DIFFUSE_WHITE_LINEAR.powf(HLG_OOTF_GAMMA);
+        let gamma_m1 = HLG_OOTF_GAMMA - 1.0;
+        (0..=65535u32)
+            .map(|i| {
+                let s = i as f32 / 65535.0;
+                let y = s * s;
+                if y > 0.0 {
+                    y.powf(gamma_m1) * hdr_scale
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    })
+}
+
+pub const HEIF_TONEMAP_BT2100: u32 = 0;
+pub const HEIF_TONEMAP_REINHARD: u32 = HEIF_TONEMAP_BT2100;
 pub const HEIF_TONEMAP_ACES_FILMIC: u32 = 1;
 
 pub const HEIF_GAMUT_DISPLAY_P3: u32 = 0;
@@ -171,15 +201,56 @@ fn convert_primaries_to_srgb_unclamped(cp: u16, r: f32, g: f32, b: f32) -> (f32,
 }
 
 #[inline(always)]
-fn convert_primaries_linear(cp: u16, target_gamut: u32, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let (or, og, ob) = if target_gamut == HEIF_GAMUT_SRGB {
+fn convert_primaries_unclamped(cp: u16, target_gamut: u32, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    if target_gamut == HEIF_GAMUT_SRGB {
         convert_primaries_to_srgb_unclamped(cp, r, g, b)
     } else if cp == 9 {
         apply_mat3(&BT2020_TO_DISPLAY_P3, r, g, b)
     } else {
         (r, g, b)
-    };
+    }
+}
+
+#[inline(always)]
+fn convert_primaries_linear(cp: u16, target_gamut: u32, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let (or, og, ob) = convert_primaries_unclamped(cp, target_gamut, r, g, b);
     (or.clamp(0.0, 1.0), og.clamp(0.0, 1.0), ob.clamp(0.0, 1.0))
+}
+
+// Ratio-preserving C1 exponential shoulder above BT2100_SHOULDER_KNEE (0.70).
+// Scales all three channels uniformly by peak channel M = max(R, G, B) so hues stay exact.
+#[inline(always)]
+fn bt2100_shoulder_compress(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let hr = r.max(0.0);
+    let hg = g.max(0.0);
+    let hb = b.max(0.0);
+    let m = hr.max(hg).max(hb);
+    if m <= BT2100_SHOULDER_KNEE || m <= 1e-7 {
+        (hr, hg, hb)
+    } else {
+        let compressed = BT2100_SHOULDER_KNEE
+            + BT2100_SHOULDER_HEAD * (1.0 - (-(m - BT2100_SHOULDER_KNEE) / BT2100_SHOULDER_HEAD).exp());
+        let s = compressed / m;
+        (hr * s, hg * s, hb * s)
+    }
+}
+
+#[inline(always)]
+fn bt2100_hlg_tone_map(
+    ootf_lut: &[f32],
+    cp: u16,
+    target_gamut: u32,
+    yr: f32,
+    yg: f32,
+    yb: f32,
+    sr: f32,
+    sg: f32,
+    sb: f32,
+) -> (f32, f32, f32) {
+    let y_lum = (yr * sr + yg * sg + yb * sb).clamp(0.0, 1.0);
+    let ootf = ootf_lut[(y_lum.sqrt() * 65535.0 + 0.5) as usize];
+    let (pr, pg, pb) = convert_primaries_unclamped(cp, target_gamut, sr, sg, sb);
+    bt2100_shoulder_compress(pr * ootf, pg * ootf, pb * ootf)
 }
 
 #[inline(always)]
@@ -403,7 +474,7 @@ fn srgb_to_linear(v: f32) -> f32 {
     }
 }
 
-/// Apply HDR tone-mapping (HLG / PQ) with Reinhard or ACES Filmic, convert gamut to target
+/// Apply HDR tone-mapping (HLG / PQ) with neutral BT.2100 or ACES Filmic, convert gamut to target
 /// (Display P3 or sRGB), encode with sRGB TRC and 4x4 Bayer ordered dithering -> 32bppBGRA.
 fn tone_map_hdr_to_bgra8(
     img: &DecodedImage,
@@ -428,6 +499,11 @@ fn tone_map_hdr_to_bgra8(
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
     const INV_65535: f32 = 1.0 / 65535.0;
     let hlg_table = if tc == 18 { Some(hlg_lut()) } else { None };
+    let ootf_table = if tc == 18 && !use_aces {
+        Some(hlg_ootf_gain_lut())
+    } else {
+        None
+    };
     let srgb_table = srgb_sqrt_lut_255();
     let row_stride_src = (w as usize) * 4;
     let row_stride_dst = (w as usize) * 4;
@@ -483,25 +559,21 @@ fn tone_map_hdr_to_bgra8(
                 let (lr, lg, lb) = if use_aces {
                     let gain = if is_hlg { 4.8_f32 } else { 1.15_f32 };
                     aces_filmic_tone_map(cp, target_gamut, sr * gain, sg * gain, sb * gain)
+                } else if is_hlg {
+                    bt2100_hlg_tone_map(
+                        ootf_table.unwrap(),
+                        cp,
+                        target_gamut,
+                        yr,
+                        yg,
+                        yb,
+                        sr,
+                        sg,
+                        sb,
+                    )
                 } else {
-                    let y_lum = yr * sr + yg * sg + yb * sb;
-                    let (tr, tg, tb) = if y_lum > 1e-7 {
-                        if is_hlg {
-                            const GAIN: f32 = 4.8;
-                            let l = y_lum * GAIN;
-                            let l_out = l * (1.0 + l / (GAIN * GAIN)) / (1.0 + l);
-                            let s = l_out / y_lum;
-                            (sr * s, sg * s, sb * s)
-                        } else {
-                            const WHITE: f32 = 5.0;
-                            let l_out = y_lum * (1.0 + y_lum / (WHITE * WHITE)) / (1.0 + y_lum);
-                            let s = l_out / y_lum;
-                            (sr * s, sg * s, sb * s)
-                        }
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    };
-                    convert_primaries_linear(cp, target_gamut, tr, tg, tb)
+                    let (pr, pg, pb) = convert_primaries_unclamped(cp, target_gamut, sr, sg, sb);
+                    bt2100_shoulder_compress(pr, pg, pb)
                 };
 
                 let d = bayer_row[x & 3];
@@ -743,7 +815,7 @@ pub unsafe extern "C" fn heif_wic_decode(
     heif_wic_decode_ex(
         input_ptr,
         input_len,
-        HEIF_TONEMAP_REINHARD,
+        HEIF_TONEMAP_BT2100,
         HEIF_GAMUT_DISPLAY_P3,
         out,
     )
@@ -829,5 +901,47 @@ pub unsafe extern "C" fn heif_wic_free(decoded: *mut HeifWicDecoded) {
         let _ = Vec::from_raw_parts(d.icc_ptr, d.icc_len, d.icc_len);
         d.icc_ptr = ptr::null_mut();
         d.icc_len = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt2100_neutral_curve_is_monotonic_accurate_and_preserves_warm_hue() {
+        let ootf = hlg_ootf_gain_lut();
+        let (r0, g0, b0) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, 0.0, 0.0, 0.0);
+        assert_eq!((r0, g0, b0), (0.0, 0.0, 0.0));
+
+        // HLG 0.38 (~18% middle gray) stays close to 0.17 linear without ACES dark-toe crush.
+        let e38 = hlg_inv_oetf(0.38);
+        let (g38, _, _) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, e38, e38, e38);
+        assert!(g38 > 0.15 && g38 < 0.19, "HLG 0.38 neutral gray: {g38}");
+
+        // HLG 0.75 diffuse white maps to ~0.89 linear after smooth shoulder above 0.70.
+        let e75 = hlg_inv_oetf(0.75);
+        let (w75r, w75g, w75b) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, e75, e75, e75);
+        assert!((w75r - 0.8896).abs() < 0.005, "HLG 0.75 white: {w75r}");
+        assert!((w75r - w75g).abs() < 1e-4 && (w75g - w75b).abs() < 1e-4);
+
+        // Monotonic neutral ramp across 0..=1 in both Display P3 and sRGB.
+        for gamut in [HEIF_GAMUT_DISPLAY_P3, HEIF_GAMUT_SRGB] {
+            let mut prev = 0.0f32;
+            for i in 0..=100 {
+                let e = hlg_inv_oetf(i as f32 / 100.0);
+                let (r, _, _) = bt2100_hlg_tone_map(ootf, 9, gamut, 0.2627, 0.6780, 0.0593, e, e, e);
+                assert!(r >= prev - 1e-6 && r <= 1.0 + 1e-6);
+                prev = r;
+            }
+        }
+
+        // Warm sunset highlight (HLG BT.2020 [195, 164, 109]/255) preserves exact R/G ratio.
+        let sr = hlg_inv_oetf(195.0 / 255.0);
+        let sg = hlg_inv_oetf(164.0 / 255.0);
+        let sb = hlg_inv_oetf(109.0 / 255.0);
+        let (pr, pg, _) = apply_mat3(&BT2020_TO_DISPLAY_P3, sr, sg, sb);
+        let (or, og, _) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, sr, sg, sb);
+        assert!((or / og - pr / pg).abs() < 1e-4, "warm sunset R/G ratio drifted");
     }
 }

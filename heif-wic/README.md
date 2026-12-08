@@ -12,7 +12,7 @@ A lightweight Windows Imaging Component (WIC) COM decoder (`heif_wic.dll`) power
 ## Design & Color Pipeline
 
 - **Format Matching & Priority**: Registers `.hif`, `.heic`, `.heif` container patterns (`ftyp` + `heic`/`heix`/`mif1`/`msf1`...) with `ArbitrationPriority = 10` (`HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\...` + WIC `BitmapDecoders` registration), while strictly rejecting `avif`/`avis` brands so stock AVIF decoders remain unaffected.
-- **Pixel Output**: Decodes internally in 16-bit / `f32` precision, applies **BT.2408 HLG scene recovery → Reinhard HDR→SDR tone mapping (`GAIN=4.8`) → BT.2020-to-Display P3 gamut transform**, and converts to `32bppBGRA` with a zero-mean **4×4 Bayer ordered dither** to eliminate 8-bit sky banding.
+- **Pixel Output**: Decodes internally in 16-bit / `f32` precision, applies **neutral ITU-R BT.2100/BT.2408 HLG OOTF (`gamma=1.05`, diffuse white `0.75 → 1.00`) → BT.2020-to-Display P3 gamut transform → hue-preserving C1 exponential shoulder above `0.70`**, and converts to `32bppBGRA` with a zero-mean **4×4 Bayer ordered dither** to eliminate 8-bit sky banding.
 - **Color Profile**: Embeds a spec-compliant ICC v4 **Display P3** profile (`desc` + `text` + `para` sRGB TRC), passing Windows WIC/WCS/Direct2D color-management verification.
 - **Metadata**: Parses EXIF TIFF/Orientation from `Exif` items and exposes them via `IWICMetadataQueryReader` so portrait photos rotate automatically in Explorer and Photos.
 
@@ -20,9 +20,9 @@ A lightweight Windows Imaging Component (WIC) COM decoder (`heif_wic.dll`) power
 
 After installation, right-clicking any `.hif` / `.heif` / `.heic` file in Windows Explorer (under **"Show more options"** or **`Shift + Right-Click`** on Windows 11) shows a cascading **"导出为 sRGB JPG"** submenu with **2 × 3 = 6** presets:
 
-- **Reinhard - 原图 (100%)** → `<name>_reinhard.jpg` (neutral look with open shadows)
-- **Reinhard - 50%** → `<name>_reinhard_50.jpg`
-- **Reinhard - 25%** → `<name>_reinhard_25.jpg` (compact, ready for instant messaging)
+- **BT.2100 - 原图 (100%)** → `<name>_bt2100.jpg` (neutral hue-preserving BT.2100/BT.2408 look with open shadows)
+- **BT.2100 - 50%** → `<name>_bt2100_50.jpg`
+- **BT.2100 - 25%** → `<name>_bt2100_25.jpg` (compact, ready for instant messaging)
 - **ACES Filmic - 原图 (100%)** → `<name>_aces.jpg` (Stephen Hill ACES Fitted S-curve contrast)
 - **ACES Filmic - 50%** → `<name>_aces_50.jpg`
 - **ACES Filmic - 25%** → `<name>_aces_25.jpg`
@@ -74,6 +74,6 @@ Outputs `build\heif_wic.dll`, `build\heif_export.exe`, `build\test_heif_local.ex
 
 ### Customization Entry Points
 
-- **Tone Mapping / Target Gamut**: `rust-heif-dec/src/lib.rs` (`heif_wic_decode_ex` supports Reinhard / ACES Filmic and Display P3 / sRGB).
+- **Tone Mapping / Target Gamut**: `rust-heif-dec/src/lib.rs` (`heif_wic_decode_ex` supports neutral BT.2100 / ACES Filmic and Display P3 / sRGB).
 - **Context Menu & Export Quality**: `heif_export.cpp` (default JPEG quality `0.92f` and `RegisterContextMenu`).
 - **Registered Extensions & File Patterns**: `heif_wic.cpp` (`DllRegisterServer` registry keys and `MatchPattern` / `QueryCapability`).

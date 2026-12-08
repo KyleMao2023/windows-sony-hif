@@ -20,7 +20,7 @@ struct HeifWicDecoded {
     size_t icc_len;
 };
 
-static constexpr uint32_t HEIF_TONEMAP_REINHARD = 0;
+static constexpr uint32_t HEIF_TONEMAP_BT2100 = 0;
 static constexpr uint32_t HEIF_TONEMAP_ACES_FILMIC = 1;
 static constexpr uint32_t HEIF_GAMUT_DISPLAY_P3 = 0;
 static constexpr uint32_t HEIF_GAMUT_SRGB = 1;
@@ -35,7 +35,7 @@ void heif_wic_free(HeifWicDecoded* decoded);
 }
 
 struct ExportOptions {
-    uint32_t toneMap = HEIF_TONEMAP_REINHARD;
+    uint32_t toneMap = HEIF_TONEMAP_BT2100;
     uint32_t scalePercent = 100;
     float jpegQuality = 0.92f;
     bool quiet = false;
@@ -113,7 +113,7 @@ static std::wstring BuildDefaultOutputPath(const std::wstring& inputPath, const 
         ? inputPath.substr(0, dot)
         : inputPath;
 
-    const WCHAR* tmTag = (opt.toneMap == HEIF_TONEMAP_ACES_FILMIC) ? L"_aces" : L"_reinhard";
+    const WCHAR* tmTag = (opt.toneMap == HEIF_TONEMAP_ACES_FILMIC) ? L"_aces" : L"_bt2100";
     std::wstring scaleTag;
     if (opt.scalePercent != 100) {
         scaleTag = L"_" + std::to_wstring(opt.scalePercent);
@@ -265,8 +265,9 @@ static bool ParseArgs(int argc, LPWSTR* argv, ExportOptions& opt, std::wstring& 
         if (a == L"--tonemap" || a == L"-t") {
             if (i + 1 >= argc) { err = L"缺少 --tonemap 参数。"; return false; }
             std::wstring v = argv[++i];
-            if (_wcsicmp(v.c_str(), L"reinhard") == 0) {
-                opt.toneMap = HEIF_TONEMAP_REINHARD;
+            if (_wcsicmp(v.c_str(), L"bt2100") == 0 || _wcsicmp(v.c_str(), L"bt.2100") == 0 ||
+                _wcsicmp(v.c_str(), L"reinhard") == 0) {
+                opt.toneMap = HEIF_TONEMAP_BT2100;
             } else if (_wcsicmp(v.c_str(), L"aces") == 0 || _wcsicmp(v.c_str(), L"aces-filmic") == 0) {
                 opt.toneMap = HEIF_TONEMAP_ACES_FILMIC;
             } else {
@@ -307,7 +308,7 @@ static bool ParseArgs(int argc, LPWSTR* argv, ExportOptions& opt, std::wstring& 
         return true;
     }
     if (opt.inputs.empty()) {
-        err = L"用法: heif_export.exe --tonemap <reinhard|aces> --scale <100|50|25> [--quality 92] [--output out.jpg] <file.HIF>";
+        err = L"用法: heif_export.exe --tonemap <bt2100|aces> --scale <100|50|25> [--quality 92] [--output out.jpg] <file.HIF>";
         return false;
     }
     if (!opt.explicitOutput.empty() && opt.inputs.size() > 1) {
@@ -340,12 +341,12 @@ static bool RegisterContextMenu(std::wstring& err) {
         bool sepBefore;
     };
     const MenuItemDef items[] = {
-        { L"01_reinhard_100", L"Reinhard - \u539F\u56FE (100%)",    L"--tonemap reinhard --scale 100", false },
-        { L"02_reinhard_050", L"Reinhard - 50%",                     L"--tonemap reinhard --scale 50",  false },
-        { L"03_reinhard_025", L"Reinhard - 25%",                     L"--tonemap reinhard --scale 25",  false },
-        { L"04_aces_100",     L"ACES Filmic - \u539F\u56FE (100%)", L"--tonemap aces --scale 100",     true  },
-        { L"05_aces_050",     L"ACES Filmic - 50%",                  L"--tonemap aces --scale 50",      false },
-        { L"06_aces_025",     L"ACES Filmic - 25%",                  L"--tonemap aces --scale 25",      false },
+        { L"01_bt2100_100", L"BT.2100 - \u539F\u56FE (100%)",    L"--tonemap bt2100 --scale 100", false },
+        { L"02_bt2100_050", L"BT.2100 - 50%",                     L"--tonemap bt2100 --scale 50",  false },
+        { L"03_bt2100_025", L"BT.2100 - 25%",                     L"--tonemap bt2100 --scale 25",  false },
+        { L"04_aces_100",   L"ACES Filmic - \u539F\u56FE (100%)", L"--tonemap aces --scale 100",   true  },
+        { L"05_aces_050",   L"ACES Filmic - 50%",                 L"--tonemap aces --scale 50",    false },
+        { L"06_aces_025",   L"ACES Filmic - 25%",                 L"--tonemap aces --scale 25",    false },
     };
     const WCHAR* exts[] = { L".hif", L".heif", L".heic" };
 

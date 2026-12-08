@@ -81,6 +81,15 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
+// Neutral desktop ITU-R BT.2100 / BT.2408 HLG viewing parameters for 16-bit tone-mapped mode:
+// gamma=1.05 (ambient desktop display), diffuse white (HLG 0.75) -> 1.00 linear,
+// C1-smooth peak-channel exponential shoulder above 0.70 preserving exact hue.
+const HLG_TM_GAMMA: f32 = 1.05;
+const HLG_TM_WHITE_TARGET: f32 = 1.00;
+const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
+const BT2100_SHOULDER_KNEE: f32 = 0.70;
+const BT2100_SHOULDER_HEAD: f32 = 1.0 - BT2100_SHOULDER_KNEE;
+
 fn hlg_lut() -> &'static [f32] {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -88,6 +97,41 @@ fn hlg_lut() -> &'static [f32] {
             .map(|i| hlg_inv_oetf(i as f32 / 65535.0))
             .collect()
     })
+}
+
+fn hlg_tm_ootf_gain_lut() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let hdr_scale = HLG_TM_WHITE_TARGET / HLG_DIFFUSE_WHITE_LINEAR.powf(HLG_TM_GAMMA);
+        let gamma_m1 = HLG_TM_GAMMA - 1.0;
+        (0..=65535u32)
+            .map(|i| {
+                let s = i as f32 / 65535.0;
+                let y = s * s;
+                if y > 0.0 {
+                    y.powf(gamma_m1) * hdr_scale
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    })
+}
+
+#[inline(always)]
+fn bt2100_shoulder_compress(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let hr = r.max(0.0);
+    let hg = g.max(0.0);
+    let hb = b.max(0.0);
+    let m = hr.max(hg).max(hb);
+    if m <= BT2100_SHOULDER_KNEE || m <= 1e-7 {
+        (hr, hg, hb)
+    } else {
+        let compressed = BT2100_SHOULDER_KNEE
+            + BT2100_SHOULDER_HEAD * (1.0 - (-(m - BT2100_SHOULDER_KNEE) / BT2100_SHOULDER_HEAD).exp());
+        let s = compressed / m;
+        (hr * s, hg * s, hb * s)
+    }
 }
 
 fn srgb_sqrt_lut_ps16() -> &'static [f32] {
@@ -635,6 +679,7 @@ pub unsafe extern "C" fn sony_hif_decode(
                 let mut out_bytes = vec![0u8; out_u16s * 2];
                 let is_hdr_tc = embedded_icc.is_none() && (tc == 18 || tc == 16);
                 let hlg_table = if is_hdr_tc && tc == 18 { Some(hlg_lut()) } else { None };
+                let ootf_table = if is_hdr_tc && tc == 18 { Some(hlg_tm_ootf_gain_lut()) } else { None };
                 let srgb_table = srgb_sqrt_lut_ps16();
                 let row_u16s = (w as usize) * (planes as usize);
 
@@ -659,16 +704,9 @@ pub unsafe extern "C" fn sony_hif_decode(
                                             hlg_inv_oetf((src[2] as f32 * INV_65535 / af).min(1.0)),
                                         )
                                     };
-                                    let y_lum = yr * sr + yg * sg + yb * sb;
-                                    if y_lum > 1e-7 {
-                                        const GAIN: f32 = 4.8;
-                                        let l = y_lum * GAIN;
-                                        let l_out = l * (1.0 + l / (GAIN * GAIN)) / (1.0 + l);
-                                        let s = l_out / y_lum;
-                                        (sr * s, sg * s, sb * s)
-                                    } else {
-                                        (0.0, 0.0, 0.0)
-                                    }
+                                    let y_lum = (yr * sr + yg * sg + yb * sb).clamp(0.0, 1.0);
+                                    let ootf = ootf_table.unwrap()[(y_lum.sqrt() * 65535.0 + 0.5) as usize];
+                                    bt2100_shoulder_compress(sr * ootf, sg * ootf, sb * ootf)
                                 } else {
                                     let (mut r, mut g, mut b) = (
                                         src[0] as f32 * INV_65535,
@@ -686,15 +724,7 @@ pub unsafe extern "C" fn sony_hif_decode(
                                         pq_eotf_sdr_norm(g),
                                         pq_eotf_sdr_norm(b),
                                     );
-                                    let y_lum = yr * sr + yg * sg + yb * sb;
-                                    if y_lum > 1e-7 {
-                                        const WHITE: f32 = 5.0;
-                                        let l_out = y_lum * (1.0 + y_lum / (WHITE * WHITE)) / (1.0 + y_lum);
-                                        let s = l_out / y_lum;
-                                        (sr * s, sg * s, sb * s)
-                                    } else {
-                                        (0.0, 0.0, 0.0)
-                                    }
+                                    bt2100_shoulder_compress(sr, sg, sb)
                                 };
                                 (
                                     linear_to_srgb_ps16_fast(srgb_table, lr),
@@ -840,4 +870,32 @@ pub unsafe extern "C" fn sony_hif_free(decoded: *mut SonyHifDecoded) {
     free_c_buf(&mut d.icc_ptr, &mut d.icc_len);
     free_c_buf(&mut d.exif_ptr, &mut d.exif_len);
     free_c_buf(&mut d.xmp_ptr, &mut d.xmp_len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt2100_16bit_tonemap_is_monotonic_neutral_and_hue_preserving() {
+        let ootf = hlg_tm_ootf_gain_lut();
+        let mut prev = 0.0f32;
+        for i in 0..=100 {
+            let e = hlg_inv_oetf(i as f32 / 100.0);
+            let y = e.clamp(0.0, 1.0);
+            let gain = ootf[(y.sqrt() * 65535.0 + 0.5) as usize];
+            let (r, g, b) = bt2100_shoulder_compress(e * gain, e * gain, e * gain);
+            assert!(r >= prev - 1e-6 && r <= 1.0 + 1e-6);
+            assert!((r - g).abs() < 1e-6 && (g - b).abs() < 1e-6);
+            prev = r;
+        }
+        // Warm highlight preserves exact native BT.2020 R/G ratio above shoulder knee.
+        let sr = hlg_inv_oetf(195.0 / 255.0);
+        let sg = hlg_inv_oetf(164.0 / 255.0);
+        let sb = hlg_inv_oetf(109.0 / 255.0);
+        let y = (0.2627 * sr + 0.6780 * sg + 0.0593 * sb).clamp(0.0, 1.0);
+        let gain = ootf[(y.sqrt() * 65535.0 + 0.5) as usize];
+        let (or, og, _) = bt2100_shoulder_compress(sr * gain, sg * gain, sb * gain);
+        assert!((or / og - sr / sg).abs() < 1e-5);
+    }
 }
