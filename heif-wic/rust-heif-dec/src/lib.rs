@@ -64,12 +64,15 @@ fn pq_eotf_sdr_norm(v: f32) -> f32 {
 // Neutral desktop ITU-R BT.2100 / BT.2408 HLG viewing parameters:
 // gamma=1.05 (ambient desktop display without artificial vivid boost),
 // diffuse white (HLG 0.75, E=0.26496256) maps to 1.00 linear SDR white,
-// C1-smooth peak-channel exponential shoulder above 0.70 preserves exact hue.
+// target-gamut linear luminance Y drives a C1 rational shoulder above 0.30,
+// followed by constant-hue gamut projection toward neutral anchor (0.70 * y_out)
+// to prevent complementary-color cutout halos while preserving saturated sky/sunset hues.
 const HLG_OOTF_GAMMA: f32 = 1.05;
 const HLG_WHITE_TARGET: f32 = 1.00;
 const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
-const BT2100_SHOULDER_KNEE: f32 = 0.70;
+const BT2100_SHOULDER_KNEE: f32 = 0.30;
 const BT2100_SHOULDER_HEAD: f32 = 1.0 - BT2100_SHOULDER_KNEE;
+const BT2100_GAMUT_ANCHOR: f32 = 0.70;
 
 fn hlg_lut() -> &'static [f32] {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
@@ -217,22 +220,47 @@ fn convert_primaries_linear(cp: u16, target_gamut: u32, r: f32, g: f32, b: f32) 
     (or.clamp(0.0, 1.0), og.clamp(0.0, 1.0), ob.clamp(0.0, 1.0))
 }
 
-// Ratio-preserving C1 exponential shoulder above BT2100_SHOULDER_KNEE (0.70).
-// Scales all three channels uniformly by peak channel M = max(R, G, B) so hues stay exact.
+// Luminance-driven C1 rational shoulder above BT2100_SHOULDER_KNEE (0.30) +
+// constant-hue gamut projection toward neutral anchor (0.70 * y_out).
+// Avoids both max(R,G,B) complementary-color border halos and per-channel hue shifts.
 #[inline(always)]
-fn bt2100_shoulder_compress(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let hr = r.max(0.0);
-    let hg = g.max(0.0);
-    let hb = b.max(0.0);
-    let m = hr.max(hg).max(hb);
-    if m <= BT2100_SHOULDER_KNEE || m <= 1e-7 {
-        (hr, hg, hb)
+fn bt2100_shoulder_compress(r: f32, g: f32, b: f32, target_gamut: u32) -> (f32, f32, f32) {
+    let (wr, wg, wb) = if target_gamut == HEIF_GAMUT_SRGB {
+        (0.2126390_f32, 0.7151687_f32, 0.0721923_f32)
     } else {
-        let compressed = BT2100_SHOULDER_KNEE
-            + BT2100_SHOULDER_HEAD * (1.0 - (-(m - BT2100_SHOULDER_KNEE) / BT2100_SHOULDER_HEAD).exp());
-        let s = compressed / m;
-        (hr * s, hg * s, hb * s)
+        (0.2289746_f32, 0.6917385_f32, 0.0792869_f32)
+    };
+    let y = (wr * r + wg * g + wb * b).max(0.0);
+    if y <= 1e-7 {
+        return (0.0, 0.0, 0.0);
     }
+    let y_out = if y <= BT2100_SHOULDER_KNEE {
+        y
+    } else {
+        let d = y - BT2100_SHOULDER_KNEE;
+        BT2100_SHOULDER_KNEE + BT2100_SHOULDER_HEAD * d / (d + BT2100_SHOULDER_HEAD)
+    };
+    let s = y_out / y;
+    let cr = r * s;
+    let cg = g * s;
+    let cb = b * s;
+
+    let a = (y_out * BT2100_GAMUT_ANCHOR).clamp(0.0, 1.0);
+    let mut frac = 1.0_f32;
+    let max_c = cr.max(cg).max(cb);
+    if max_c > 1.0 && max_c > a {
+        frac = frac.min((1.0 - a) / (max_c - a));
+    }
+    let min_c = cr.min(cg).min(cb);
+    if min_c < 0.0 && a > min_c {
+        frac = frac.min(a / (a - min_c));
+    }
+    frac = frac.clamp(0.0, 1.0);
+    (
+        (a + frac * (cr - a)).clamp(0.0, 1.0),
+        (a + frac * (cg - a)).clamp(0.0, 1.0),
+        (a + frac * (cb - a)).clamp(0.0, 1.0),
+    )
 }
 
 #[inline(always)]
@@ -250,7 +278,7 @@ fn bt2100_hlg_tone_map(
     let y_lum = (yr * sr + yg * sg + yb * sb).clamp(0.0, 1.0);
     let ootf = ootf_lut[(y_lum.sqrt() * 65535.0 + 0.5) as usize];
     let (pr, pg, pb) = convert_primaries_unclamped(cp, target_gamut, sr, sg, sb);
-    bt2100_shoulder_compress(pr * ootf, pg * ootf, pb * ootf)
+    bt2100_shoulder_compress(pr * ootf, pg * ootf, pb * ootf, target_gamut)
 }
 
 #[inline(always)]
@@ -573,7 +601,7 @@ fn tone_map_hdr_to_bgra8(
                     )
                 } else {
                     let (pr, pg, pb) = convert_primaries_unclamped(cp, target_gamut, sr, sg, sb);
-                    bt2100_shoulder_compress(pr, pg, pb)
+                    bt2100_shoulder_compress(pr, pg, pb, target_gamut)
                 };
 
                 let d = bayer_row[x & 3];
@@ -919,10 +947,10 @@ mod tests {
         let (g38, _, _) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, e38, e38, e38);
         assert!(g38 > 0.15 && g38 < 0.19, "HLG 0.38 neutral gray: {g38}");
 
-        // HLG 0.75 diffuse white maps to ~0.89 linear after smooth shoulder above 0.70.
+        // HLG 0.75 diffuse white (Y=1.00) maps to 0.65 linear after C1 rational shoulder above 0.30.
         let e75 = hlg_inv_oetf(0.75);
         let (w75r, w75g, w75b) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, e75, e75, e75);
-        assert!((w75r - 0.8896).abs() < 0.005, "HLG 0.75 white: {w75r}");
+        assert!((w75r - 0.6500).abs() < 0.005, "HLG 0.75 white: {w75r}");
         assert!((w75r - w75g).abs() < 1e-4 && (w75g - w75b).abs() < 1e-4);
 
         // Monotonic neutral ramp across 0..=1 in both Display P3 and sRGB.
@@ -936,12 +964,28 @@ mod tests {
             }
         }
 
-        // Warm sunset highlight (HLG BT.2020 [195, 164, 109]/255) preserves exact R/G ratio.
+        // Warm sunset highlight (HLG BT.2020 [195, 164, 109]/255) preserves exact linear hue angle.
         let sr = hlg_inv_oetf(195.0 / 255.0);
         let sg = hlg_inv_oetf(164.0 / 255.0);
         let sb = hlg_inv_oetf(109.0 / 255.0);
-        let (pr, pg, _) = apply_mat3(&BT2020_TO_DISPLAY_P3, sr, sg, sb);
-        let (or, og, _) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, sr, sg, sb);
-        assert!((or / og - pr / pg).abs() < 1e-4, "warm sunset R/G ratio drifted");
+        let (pr, pg, pb) = apply_mat3(&BT2020_TO_DISPLAY_P3, sr, sg, sb);
+        let (or, og, ob) = bt2100_hlg_tone_map(ootf, 9, HEIF_GAMUT_DISPLAY_P3, 0.2627, 0.6780, 0.0593, sr, sg, sb);
+        let expected_hue = (pr - pg) / (pg - pb);
+        let actual_hue = (or - og) / (og - ob);
+        assert!((actual_hue - expected_hue).abs() < 1e-4, "warm sunset hue drifted: {expected_hue} -> {actual_hue}");
+
+        // Complementary-color sky/tree border regression (DSC06607.HIF):
+        // averaging bright blue sky [0.89, 1.48, 2.10] and sunlit orange tree [1.34, 1.00, 0.75]
+        // must remain smooth without a max(R,G,B) white cutout halo.
+        let (sr1, sg1, sb1) = bt2100_shoulder_compress(0.89, 1.48, 2.10, HEIF_GAMUT_DISPLAY_P3);
+        let (mr, mg, mb) = bt2100_shoulder_compress(1.115, 1.24, 1.425, HEIF_GAMUT_DISPLAY_P3);
+        let (tr, tg, tb) = bt2100_shoulder_compress(1.34, 1.00, 0.75, HEIF_GAMUT_DISPLAY_P3);
+        let y_sky = 0.2289746 * sr1 + 0.6917385 * sg1 + 0.0792869 * sb1;
+        let y_mid = 0.2289746 * mr + 0.6917385 * mg + 0.0792869 * mb;
+        let y_tree = 0.2289746 * tr + 0.6917385 * tg + 0.0792869 * tb;
+        assert!(
+            y_mid <= y_sky.max(y_tree) + 0.02,
+            "complementary border halo detected: sky={y_sky:.3} mid={y_mid:.3} tree={y_tree:.3}"
+        );
     }
 }

@@ -12,7 +12,7 @@ A lightweight Windows Imaging Component (WIC) COM decoder (`heif_wic.dll`) power
 ## Design & Color Pipeline
 
 - **Format Matching & Priority**: Registers `.hif`, `.heic`, `.heif` container patterns (`ftyp` + `heic`/`heix`/`mif1`/`msf1`...) with `ArbitrationPriority = 10` (`HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\...` + WIC `BitmapDecoders` registration), while strictly rejecting `avif`/`avis` brands so stock AVIF decoders remain unaffected.
-- **Pixel Output**: Decodes internally in 16-bit / `f32` precision, applies **neutral ITU-R BT.2100/BT.2408 HLG OOTF (`gamma=1.05`, diffuse white `0.75 → 1.00`) → BT.2020-to-Display P3 gamut transform → hue-preserving C1 exponential shoulder above `0.70`**, and converts to `32bppBGRA` with a zero-mean **4×4 Bayer ordered dither** to eliminate 8-bit sky banding.
+- **Pixel Output**: Decodes internally in 16-bit / `f32` precision, applies **neutral ITU-R BT.2100/BT.2408 HLG OOTF (`gamma=1.05`, diffuse white `0.75 → 1.00`) → BT.2020-to-Display P3 gamut transform → target-luminance C1 rational shoulder above `0.30` with constant-hue gamut projection (`anchor=0.70`)** to eliminate both per-channel hue shifts and `max(R,G,B)` complementary-color border halos, and converts to `32bppBGRA` with a zero-mean **4×4 Bayer ordered dither** to eliminate 8-bit sky banding.
 - **Color Profile**: Embeds a spec-compliant ICC v4 **Display P3** profile (`desc` + `text` + `para` sRGB TRC), passing Windows WIC/WCS/Direct2D color-management verification.
 - **Metadata**: Parses EXIF TIFF/Orientation from `Exif` items and exposes them via `IWICMetadataQueryReader` so portrait photos rotate automatically in Explorer and Photos.
 

@@ -83,12 +83,14 @@ fn linear_to_srgb(v: f32) -> f32 {
 
 // Neutral desktop ITU-R BT.2100 / BT.2408 HLG viewing parameters for 16-bit tone-mapped mode:
 // gamma=1.05 (ambient desktop display), diffuse white (HLG 0.75) -> 1.00 linear,
-// C1-smooth peak-channel exponential shoulder above 0.70 preserving exact hue.
+// native-gamut luminance Y drives a C1 rational shoulder above 0.30, followed by constant-hue
+// gamut projection toward neutral anchor (0.70 * y_out) to prevent complementary-color halos.
 const HLG_TM_GAMMA: f32 = 1.05;
 const HLG_TM_WHITE_TARGET: f32 = 1.00;
 const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
-const BT2100_SHOULDER_KNEE: f32 = 0.70;
+const BT2100_SHOULDER_KNEE: f32 = 0.30;
 const BT2100_SHOULDER_HEAD: f32 = 1.0 - BT2100_SHOULDER_KNEE;
+const BT2100_GAMUT_ANCHOR: f32 = 0.70;
 
 fn hlg_lut() -> &'static [f32] {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
@@ -119,19 +121,38 @@ fn hlg_tm_ootf_gain_lut() -> &'static [f32] {
 }
 
 #[inline(always)]
-fn bt2100_shoulder_compress(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let hr = r.max(0.0);
-    let hg = g.max(0.0);
-    let hb = b.max(0.0);
-    let m = hr.max(hg).max(hb);
-    if m <= BT2100_SHOULDER_KNEE || m <= 1e-7 {
-        (hr, hg, hb)
-    } else {
-        let compressed = BT2100_SHOULDER_KNEE
-            + BT2100_SHOULDER_HEAD * (1.0 - (-(m - BT2100_SHOULDER_KNEE) / BT2100_SHOULDER_HEAD).exp());
-        let s = compressed / m;
-        (hr * s, hg * s, hb * s)
+fn bt2100_shoulder_compress(r: f32, g: f32, b: f32, yr: f32, yg: f32, yb: f32) -> (f32, f32, f32) {
+    let y = (yr * r + yg * g + yb * b).max(0.0);
+    if y <= 1e-7 {
+        return (0.0, 0.0, 0.0);
     }
+    let y_out = if y <= BT2100_SHOULDER_KNEE {
+        y
+    } else {
+        let d = y - BT2100_SHOULDER_KNEE;
+        BT2100_SHOULDER_KNEE + BT2100_SHOULDER_HEAD * d / (d + BT2100_SHOULDER_HEAD)
+    };
+    let s = y_out / y;
+    let cr = r * s;
+    let cg = g * s;
+    let cb = b * s;
+
+    let a = (y_out * BT2100_GAMUT_ANCHOR).clamp(0.0, 1.0);
+    let mut frac = 1.0_f32;
+    let max_c = cr.max(cg).max(cb);
+    if max_c > 1.0 && max_c > a {
+        frac = frac.min((1.0 - a) / (max_c - a));
+    }
+    let min_c = cr.min(cg).min(cb);
+    if min_c < 0.0 && a > min_c {
+        frac = frac.min(a / (a - min_c));
+    }
+    frac = frac.clamp(0.0, 1.0);
+    (
+        (a + frac * (cr - a)).clamp(0.0, 1.0),
+        (a + frac * (cg - a)).clamp(0.0, 1.0),
+        (a + frac * (cb - a)).clamp(0.0, 1.0),
+    )
 }
 
 fn srgb_sqrt_lut_ps16() -> &'static [f32] {
@@ -588,10 +609,10 @@ pub unsafe extern "C" fn sony_hif_decode(
     let premul = rgba16.premultiplied;
     const INV_65535: f32 = 1.0 / 65535.0;
 
-    let (yr, yg, yb) = if cp == 9 {
-        (0.2627_f32, 0.6780_f32, 0.0593_f32)
-    } else {
-        (0.2126_f32, 0.7152_f32, 0.0722_f32)
+    let (yr, yg, yb) = match cp {
+        9 => (0.2627_f32, 0.6780_f32, 0.0593_f32),
+        12 => (0.2289746_f32, 0.6917385_f32, 0.0792869_f32),
+        _ => (0.2126390_f32, 0.7151687_f32, 0.0721923_f32),
     };
 
     let (depth_out, pixel_bytes, synthesized_icc): (u32, Vec<u8>, Option<&'static [u8]>) =
@@ -706,7 +727,7 @@ pub unsafe extern "C" fn sony_hif_decode(
                                     };
                                     let y_lum = (yr * sr + yg * sg + yb * sb).clamp(0.0, 1.0);
                                     let ootf = ootf_table.unwrap()[(y_lum.sqrt() * 65535.0 + 0.5) as usize];
-                                    bt2100_shoulder_compress(sr * ootf, sg * ootf, sb * ootf)
+                                    bt2100_shoulder_compress(sr * ootf, sg * ootf, sb * ootf, yr, yg, yb)
                                 } else {
                                     let (mut r, mut g, mut b) = (
                                         src[0] as f32 * INV_65535,
@@ -724,7 +745,7 @@ pub unsafe extern "C" fn sony_hif_decode(
                                         pq_eotf_sdr_norm(g),
                                         pq_eotf_sdr_norm(b),
                                     );
-                                    bt2100_shoulder_compress(sr, sg, sb)
+                                    bt2100_shoulder_compress(sr, sg, sb, yr, yg, yb)
                                 };
                                 (
                                     linear_to_srgb_ps16_fast(srgb_table, lr),
@@ -879,23 +900,37 @@ mod tests {
     #[test]
     fn bt2100_16bit_tonemap_is_monotonic_neutral_and_hue_preserving() {
         let ootf = hlg_tm_ootf_gain_lut();
+        let (yr, yg, yb) = (0.2627_f32, 0.6780_f32, 0.0593_f32);
         let mut prev = 0.0f32;
         for i in 0..=100 {
             let e = hlg_inv_oetf(i as f32 / 100.0);
             let y = e.clamp(0.0, 1.0);
             let gain = ootf[(y.sqrt() * 65535.0 + 0.5) as usize];
-            let (r, g, b) = bt2100_shoulder_compress(e * gain, e * gain, e * gain);
+            let (r, g, b) = bt2100_shoulder_compress(e * gain, e * gain, e * gain, yr, yg, yb);
             assert!(r >= prev - 1e-6 && r <= 1.0 + 1e-6);
             assert!((r - g).abs() < 1e-6 && (g - b).abs() < 1e-6);
             prev = r;
         }
-        // Warm highlight preserves exact native BT.2020 R/G ratio above shoulder knee.
+        // Warm highlight preserves exact native BT.2020 linear hue angle across shoulder + gamut projection.
         let sr = hlg_inv_oetf(195.0 / 255.0);
         let sg = hlg_inv_oetf(164.0 / 255.0);
         let sb = hlg_inv_oetf(109.0 / 255.0);
-        let y = (0.2627 * sr + 0.6780 * sg + 0.0593 * sb).clamp(0.0, 1.0);
+        let y = (yr * sr + yg * sg + yb * sb).clamp(0.0, 1.0);
         let gain = ootf[(y.sqrt() * 65535.0 + 0.5) as usize];
-        let (or, og, _) = bt2100_shoulder_compress(sr * gain, sg * gain, sb * gain);
-        assert!((or / og - sr / sg).abs() < 1e-5);
+        let (or, og, ob) = bt2100_shoulder_compress(sr * gain, sg * gain, sb * gain, yr, yg, yb);
+        let expected_hue = (sr - sg) / (sg - sb);
+        let actual_hue = (or - og) / (og - ob);
+        assert!((actual_hue - expected_hue).abs() < 1e-4, "warm hue drifted: {expected_hue} -> {actual_hue}");
+        // Complementary-color sky/tree border regression: no white cutout halo.
+        let (sr1, sg1, sb1) = bt2100_shoulder_compress(0.89, 1.48, 2.10, yr, yg, yb);
+        let (mr, mg, mb) = bt2100_shoulder_compress(1.115, 1.24, 1.425, yr, yg, yb);
+        let (tr, tg, tb) = bt2100_shoulder_compress(1.34, 1.00, 0.75, yr, yg, yb);
+        let y_sky = yr * sr1 + yg * sg1 + yb * sb1;
+        let y_mid = yr * mr + yg * mg + yb * mb;
+        let y_tree = yr * tr + yg * tg + yb * tb;
+        assert!(
+            y_mid <= y_sky.max(y_tree) + 0.02,
+            "complementary border halo detected: sky={y_sky:.3} mid={y_mid:.3} tree={y_tree:.3}"
+        );
     }
 }

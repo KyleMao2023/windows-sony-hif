@@ -12,7 +12,7 @@
 ## 技术设计与色彩管线
 
 - **格式匹配与优先级**：向 WIC `BitmapDecoders` 注册 `.hif`、`.heic`、`.heif` 后缀及 ISO BMFF `ftyp` 模式匹配（`ArbitrationPriority = 10`），同时严格排除 `avif`/`avis` 品牌，不抢占系统或第三方 AVIF 解码。
-- **高色准像素管线**：内部以 16-bit / `f32` 高精度解码；对 HLG 照片执行 **中性标准 ITU-R BT.2100/BT.2408 HLG OOTF（`gamma=1.05`，漫反射白 `0.75 → 1.00`）→ BT.2020 至 Display P3 色域转换 → 高于 `0.70` 的保色相 C1 指数肩部压缩**，并通过零均值 **4×4 Bayer 有序抖动**量化至 `32bppBGRA`，消除 8-bit 蓝天断层。
+- **高色准像素管线**：内部以 16-bit / `f32` 高精度解码；对 HLG 照片执行 **中性标准 ITU-R BT.2100/BT.2408 HLG OOTF（`gamma=1.05`，漫反射白 `0.75 → 1.00`）→ BT.2020 至 Display P3 色域转换 → 高于 `0.30` 的亮度驱动 C1 有理肩部压缩与恒色相色域映射（锚点 `0.70`）**，消除蓝天与橙黄树梢等互补色边界的白色抠图边与高光偏色，并通过零均值 **4×4 Bayer 有序抖动**量化至 `32bppBGRA`，消除 8-bit 蓝天断层。
 - **标准 ICC v4 嵌入**：内嵌通过 Windows WCS/D2D 校验的 **Display P3 ICC v4** 描述文件（完整 `desc`、`text`、`para` sRGB TRC 标签）。
 - **元数据与方向**：解析 `Exif` 块中的方向（Orientation）并通过 `IWICMetadataQueryReader` 暴露给系统，保证竖拍照片在资源管理器与照片应用中自动摆正。
 
