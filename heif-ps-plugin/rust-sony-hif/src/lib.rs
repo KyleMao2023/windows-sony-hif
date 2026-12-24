@@ -1,5 +1,3 @@
-use heic_decoder::{ChromaUpsampling, ColorInfo, DecodedImage, RgbOptions};
-use rayon::prelude::*;
 use std::ptr;
 use std::slice;
 use std::sync::OnceLock;
@@ -35,41 +33,11 @@ pub struct SonyHifDecoded {
     pub xmp_len: usize,
 }
 
-#[inline]
-fn hlg_inv_oetf(v: f32) -> f32 {
-    const A: f32 = 0.17883277;
-    const B: f32 = 1.0 - 4.0 * A;
-    const C: f32 = 0.55991073;
-    if v <= 0.5 {
-        (v * v) / 3.0
-    } else {
-        (((v - C) / A).exp() + B) / 12.0
-    }
-}
-
-#[inline]
-fn pq_eotf_sdr_norm(v: f32) -> f32 {
-    const M1: f32 = 2610.0 / 16384.0;
-    const M2: f32 = 2523.0 / 4096.0 * 128.0;
-    const C1: f32 = 3424.0 / 4096.0;
-    const C2: f32 = 2413.0 / 4096.0 * 32.0;
-    const C3: f32 = 2392.0 / 4096.0 * 32.0;
-    let vp = v.clamp(0.0, 1.0).powf(1.0 / M2);
-    let num = (vp - C1).max(0.0);
-    let den = (C2 - C3 * vp).max(1e-7);
-    let y = (num / den).powf(1.0 / M1);
-    y * (10000.0 / 203.0)
-}
-
-#[inline]
-fn srgb_to_linear(v: f32) -> f32 {
-    let v = v.clamp(0.0, 1.0);
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
+#[path = "../../../shared/transfer.rs"]
+mod transfer;
+use transfer::{linear_rgb, render_rows, signal_lut};
+#[cfg(test)]
+use transfer::hlg_inv_oetf;
 
 #[inline]
 fn linear_to_srgb(v: f32) -> f32 {
@@ -79,6 +47,46 @@ fn linear_to_srgb(v: f32) -> f32 {
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     }
+}
+
+// HLG OOTF for Photoshop's 32-bit linear output. Keep the power function
+// on toolchains where the system powf has not been compared exhaustively.
+const GAIN_SHIFT: u32 = 12;
+const GAIN_FIRST: u32 = 100 << 23; // 2^-27, below the black cutoff
+const GAIN_END: u32 = 128 << 23; // 2.0
+
+fn hlg_power_table() -> &'static [f64] {
+    if !cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "gnu")) {
+        return &[];
+    }
+    static TABLE: OnceLock<Vec<f64>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        ((GAIN_FIRST >> GAIN_SHIFT)..=(GAIN_END >> GAIN_SHIFT))
+            .map(|i| f64::from(f32::from_bits(i << GAIN_SHIFT)).powf(f64::from(0.2_f32)))
+            .collect()
+    })
+}
+
+#[inline(always)]
+fn hlg_power(table: &[f64], y: f32) -> f32 {
+    if y <= 1e-8 {
+        return 0.0;
+    }
+    if table.is_empty() || y >= 2.0 {
+        return y.powf(0.2);
+    }
+    // 2048 equal intervals per binary exponent. For x^p, p=0.2, the chord
+    // underestimates by at most p(1-p)/(8 * 2048^2) < 4.77e-9 relative.
+    // Leave margin for f64 math. If the endpoints round differently, use powf.
+    const STEP: u32 = 1 << GAIN_SHIFT;
+    let bits = y.to_bits() - GAIN_FIRST;
+    let i = (bits >> GAIN_SHIFT) as usize;
+    let fraction = f64::from(bits & (STEP - 1)) / f64::from(STEP);
+    let a = table[i];
+    let v = a + (table[i + 1] - a) * fraction;
+    let low = (v * (1.0 - 1e-12)) as f32;
+    let high = (v * (1.0 + 5e-9)) as f32;
+    if low == high { low } else { y.powf(0.2) }
 }
 
 // Neutral desktop ITU-R BT.2100 / BT.2408 HLG viewing parameters for 16-bit tone-mapped mode:
@@ -91,15 +99,6 @@ const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
 const BT2100_SHOULDER_KNEE: f32 = 0.30;
 const BT2100_SHOULDER_HEAD: f32 = 1.0 - BT2100_SHOULDER_KNEE;
 const BT2100_GAMUT_ANCHOR: f32 = 0.70;
-
-fn hlg_lut() -> &'static [f32] {
-    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
-    LUT.get_or_init(|| {
-        (0..=65535u32)
-            .map(|i| hlg_inv_oetf(i as f32 / 65535.0))
-            .collect()
-    })
-}
 
 fn hlg_tm_ootf_gain_lut() -> &'static [f32] {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
@@ -176,7 +175,7 @@ fn linear_to_srgb_ps16_fast(lut: &[f32], v: f32) -> u16 {
     let idx = (fidx as usize).min(8191);
     let frac = fidx - idx as f32;
     let val = lut[idx] + (lut[idx + 1] - lut[idx]) * frac;
-    val.round().clamp(0.0, 32768.0) as u16
+    (f64::from(val.min(32768.0)) + 0.5) as u16
 }
 
 // Build ICC v4.0 RGB matrix+TRC profile (D50 PCS, Bradford D65->D50, desc/text/para)
@@ -404,32 +403,6 @@ fn srgb_icc() -> &'static [u8] {
     })
 }
 
-fn to_rgba16_with_fallback(
-    img: &DecodedImage,
-    ci_opt: Option<ColorInfo>,
-) -> Option<heic_decoder::RgbaImage<u16>> {
-    img.to_rgba16()
-        .or_else(|_| {
-            let prev = ci_opt.unwrap_or(ColorInfo {
-                color_primaries: 2,
-                transfer_characteristics: 2,
-                matrix_coefficients: 6,
-                full_range: true,
-            });
-            let fallback = ColorInfo {
-                color_primaries: prev.color_primaries,
-                transfer_characteristics: prev.transfer_characteristics,
-                matrix_coefficients: 6,
-                full_range: prev.full_range,
-            };
-            img.to_rgba16_with_options(&RgbOptions {
-                color: Some(fallback),
-                upsampling: ChromaUpsampling::Bilinear,
-            })
-        })
-        .ok()
-}
-
 // Reset EXIF IFD0 Orientation tag (0x0112) to 1 because pixels are already rotated by heic-decoder.
 fn patch_exif_orientation_to_1(exif: &mut [u8]) {
     if exif.len() < 8 {
@@ -567,46 +540,47 @@ pub unsafe extern "C" fn sony_hif_probe(
     0
 }
 
-fn alloc_c_buf(mut v: Vec<u8>) -> (*mut u8, usize) {
-    if v.is_empty() {
-        return (ptr::null_mut(), 0);
-    }
-    v.shrink_to_fit();
-    let len = v.len();
-    let ptr = v.as_mut_ptr();
-    std::mem::forget(v);
-    (ptr, len)
-}
+#[path = "../../../shared/buffer.rs"]
+mod buffer;
+use buffer::{alloc_c_buf, free_c_buf};
 
 #[no_mangle]
 pub unsafe extern "C" fn sony_hif_decode(
     input_ptr: *const u8,
     input_len: usize,
     mode: u32,
+    preview: bool,
     out: *mut SonyHifDecoded,
 ) -> i32 {
     if input_ptr.is_null() || input_len == 0 || out.is_null() {
         return -1;
     }
     let bytes = slice::from_raw_parts(input_ptr, input_len);
-    let Ok(img) = heic_decoder::decode(bytes) else {
+    let embedded = if preview && mode == MODE_16U_TONEMAPPED {
+        heic_decoder::inspect(bytes).ok().and_then(|(_, meta, previews)| {
+            let mut img = previews.decode(true)?;
+            img.metadata.exif = meta.exif;
+            img.metadata.xmp = meta.xmp;
+            Some(img)
+        })
+    } else {
+        None
+    };
+    let Ok(mut img) = embedded.map_or_else(|| heic_decoder::decode(bytes), Ok) else {
         return -2;
     };
 
     let ci_opt = img.color_info;
     let cp = ci_opt.map(|c| c.color_primaries).unwrap_or(1);
     let tc = ci_opt.map(|c| c.transfer_characteristics).unwrap_or(13);
-    let embedded_icc = img.metadata.icc_profile.clone();
+    let embedded_icc = img.metadata.icc_profile.take();
 
-    let Some(rgba16) = to_rgba16_with_fallback(&img, ci_opt) else {
-        return -3;
-    };
-
-    let w = rgba16.width as u32;
-    let h = rgba16.height as u32;
+    let w = img.width as u32;
+    let h = img.height as u32;
     let has_alpha = img.alpha.is_some();
+    let metadata = std::mem::take(&mut img.metadata);
     let planes: u32 = if has_alpha { 4 } else { 3 };
-    let premul = rgba16.premultiplied;
+    let premul = img.alpha.as_ref().is_some_and(|a| a.premultiplied);
     const INV_65535: f32 = 1.0 / 65535.0;
 
     let (yr, yg, yb) = match cp {
@@ -622,71 +596,26 @@ pub unsafe extern "C" fn sony_hif_decode(
                 // HLG uses ITU-R BT.2408 OOTF (gamma=1.2, 75% diffuse white = 1.0, peak = 4.9261).
                 let out_floats = (w as usize) * (h as usize) * (planes as usize);
                 let mut out_bytes = vec![0u8; out_floats * 4];
-                let hlg_table = if tc == 18 { Some(hlg_lut()) } else { None };
-                let row_floats = (w as usize) * (planes as usize);
-
-                out_bytes
-                    .par_chunks_exact_mut(row_floats * 4)
-                    .zip(rgba16.data.par_chunks_exact((w as usize) * 4))
-                    .for_each(|(dst_row, src_row)| {
-                        for x in 0..(w as usize) {
-                            let src = &src_row[x * 4..x * 4 + 4];
-                            let a16 = src[3];
-                            let af = a16 as f32 * INV_65535;
-                            let no_premul = !(premul && a16 > 0 && a16 < 65535);
-
-                            let (r_norm, g_norm, b_norm) = if no_premul {
-                                (
-                                    src[0] as f32 * INV_65535,
-                                    src[1] as f32 * INV_65535,
-                                    src[2] as f32 * INV_65535,
-                                )
-                            } else {
-                                (
-                                    (src[0] as f32 * INV_65535 / af).min(1.0),
-                                    (src[1] as f32 * INV_65535 / af).min(1.0),
-                                    (src[2] as f32 * INV_65535 / af).min(1.0),
-                                )
-                            };
-
-                            let (lr, lg, lb) = match tc {
-                                18 => {
-                                    let (sr, sg, sb) = if let (Some(tbl), true) = (hlg_table, no_premul) {
-                                        (tbl[src[0] as usize], tbl[src[1] as usize], tbl[src[2] as usize])
-                                    } else {
-                                        (hlg_inv_oetf(r_norm), hlg_inv_oetf(g_norm), hlg_inv_oetf(b_norm))
-                                    };
-                                    let y_lum = (yr * sr + yg * sg + yb * sb).max(0.0);
-                                    if y_lum > 1e-8 {
-                                        // BT.2408 HLG OOTF: 1000/203 * Y^0.2 * RGB_scene
-                                        const HLG_SCALE: f32 = 1000.0 / 203.0;
-                                        let ootf = HLG_SCALE * y_lum.powf(0.2);
-                                        (sr * ootf, sg * ootf, sb * ootf)
-                                    } else {
-                                        (0.0, 0.0, 0.0)
-                                    }
-                                }
-                                16 => (
-                                    pq_eotf_sdr_norm(r_norm),
-                                    pq_eotf_sdr_norm(g_norm),
-                                    pq_eotf_sdr_norm(b_norm),
-                                ),
-                                _ => (
-                                    srgb_to_linear(r_norm),
-                                    srgb_to_linear(g_norm),
-                                    srgb_to_linear(b_norm),
-                                ),
-                            };
-
-                            let base = x * (planes as usize) * 4;
-                            dst_row[base..base + 4].copy_from_slice(&lr.to_le_bytes());
-                            dst_row[base + 4..base + 8].copy_from_slice(&lg.to_le_bytes());
-                            dst_row[base + 8..base + 12].copy_from_slice(&lb.to_le_bytes());
-                            if has_alpha {
-                                dst_row[base + 12..base + 16].copy_from_slice(&af.to_le_bytes());
-                            }
-                        }
-                    });
+                let input_table = signal_lut(tc);
+                let power = (tc == 18).then(hlg_power_table);
+                let result = render_rows(&img, planes as usize * 4, &mut out_bytes, |_, _, src, a16, dst| {
+                    let af = a16 as f32 * INV_65535;
+                    let (mut lr, mut lg, mut lb) = linear_rgb(input_table, tc, src, a16, premul);
+                    if let Some(table) = power {
+                        let y = (yr * lr + yg * lg + yb * lb).max(0.0);
+                        let gain = (1000.0 / 203.0) * hlg_power(table, y);
+                        lr *= gain;
+                        lg *= gain;
+                        lb *= gain;
+                    }
+                    dst[..4].copy_from_slice(&lr.to_le_bytes());
+                    dst[4..8].copy_from_slice(&lg.to_le_bytes());
+                    dst[8..12].copy_from_slice(&lb.to_le_bytes());
+                    if has_alpha {
+                        dst[12..16].copy_from_slice(&af.to_le_bytes());
+                    }
+                });
+                if result.is_err() { return -3; }
 
                 let icc = match cp {
                     9 => Some(bt2020_linear_icc()),
@@ -695,133 +624,53 @@ pub unsafe extern "C" fn sony_hif_decode(
                 };
                 (32, out_bytes, icc)
             }
-            MODE_16U_TONEMAPPED => {
-                let out_u16s = (w as usize) * (h as usize) * (planes as usize);
-                let mut out_bytes = vec![0u8; out_u16s * 2];
-                let is_hdr_tc = embedded_icc.is_none() && (tc == 18 || tc == 16);
-                let hlg_table = if is_hdr_tc && tc == 18 { Some(hlg_lut()) } else { None };
-                let ootf_table = if is_hdr_tc && tc == 18 { Some(hlg_tm_ootf_gain_lut()) } else { None };
-                let srgb_table = srgb_sqrt_lut_ps16();
-                let row_u16s = (w as usize) * (planes as usize);
-
-                out_bytes
-                    .par_chunks_exact_mut(row_u16s * 2)
-                    .zip(rgba16.data.par_chunks_exact((w as usize) * 4))
-                    .for_each(|(dst_row, src_row)| {
-                        for x in 0..(w as usize) {
-                            let src = &src_row[x * 4..x * 4 + 4];
-                            let a16 = src[3];
-                            let no_premul = !(premul && a16 > 0 && a16 < 65535);
-
-                            let (r16, g16, b16) = if is_hdr_tc {
-                                let (lr, lg, lb) = if tc == 18 {
-                                    let (sr, sg, sb) = if let (Some(tbl), true) = (hlg_table, no_premul) {
-                                        (tbl[src[0] as usize], tbl[src[1] as usize], tbl[src[2] as usize])
-                                    } else {
-                                        let af = a16 as f32 * INV_65535;
-                                        (
-                                            hlg_inv_oetf((src[0] as f32 * INV_65535 / af).min(1.0)),
-                                            hlg_inv_oetf((src[1] as f32 * INV_65535 / af).min(1.0)),
-                                            hlg_inv_oetf((src[2] as f32 * INV_65535 / af).min(1.0)),
-                                        )
-                                    };
-                                    let y_lum = (yr * sr + yg * sg + yb * sb).clamp(0.0, 1.0);
-                                    let ootf = ootf_table.unwrap()[(y_lum.sqrt() * 65535.0 + 0.5) as usize];
-                                    bt2100_shoulder_compress(sr * ootf, sg * ootf, sb * ootf, yr, yg, yb)
-                                } else {
-                                    let (mut r, mut g, mut b) = (
-                                        src[0] as f32 * INV_65535,
-                                        src[1] as f32 * INV_65535,
-                                        src[2] as f32 * INV_65535,
-                                    );
-                                    if !no_premul {
-                                        let af = a16 as f32 * INV_65535;
-                                        r = (r / af).min(1.0);
-                                        g = (g / af).min(1.0);
-                                        b = (b / af).min(1.0);
-                                    }
-                                    let (sr, sg, sb) = (
-                                        pq_eotf_sdr_norm(r),
-                                        pq_eotf_sdr_norm(g),
-                                        pq_eotf_sdr_norm(b),
-                                    );
-                                    bt2100_shoulder_compress(sr, sg, sb, yr, yg, yb)
-                                };
-                                (
-                                    linear_to_srgb_ps16_fast(srgb_table, lr),
-                                    linear_to_srgb_ps16_fast(srgb_table, lg),
-                                    linear_to_srgb_ps16_fast(srgb_table, lb),
-                                )
-                            } else {
-                                let (mut r, mut g, mut b) = (src[0], src[1], src[2]);
-                                if !no_premul {
-                                    let a32 = a16 as u32;
-                                    r = (((r as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                                    g = (((g as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                                    b = (((b as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                                }
-                                (
-                                    (((r as u32) * 32768 + 32767) / 65535) as u16,
-                                    (((g as u32) * 32768 + 32767) / 65535) as u16,
-                                    (((b as u32) * 32768 + 32767) / 65535) as u16,
-                                )
-                            };
-
-                            let base = x * (planes as usize) * 2;
-                            dst_row[base..base + 2].copy_from_slice(&r16.to_le_bytes());
-                            dst_row[base + 2..base + 4].copy_from_slice(&g16.to_le_bytes());
-                            dst_row[base + 4..base + 6].copy_from_slice(&b16.to_le_bytes());
-                            if has_alpha {
-                                let a_ps = (((a16 as u32) * 32768 + 32767) / 65535) as u16;
-                                dst_row[base + 6..base + 8].copy_from_slice(&a_ps.to_le_bytes());
-                            }
-                        }
-                    });
-
-                let icc = if embedded_icc.is_some() {
-                    None
-                } else {
-                    match cp {
-                        9 => Some(bt2020_srgb_icc()),
-                        12 => Some(display_p3_srgb_icc()),
-                        _ => Some(srgb_icc()),
-                    }
-                };
-                (16, out_bytes, icc)
-            }
             _ => {
-                // MODE_16U_RAW_SIGNAL: direct 10/16-bit coded signal scaled to Photoshop 0..=32768
+                // Raw signal and non-HDR inputs share the same Photoshop 16-bit scaling.
                 let out_u16s = (w as usize) * (h as usize) * (planes as usize);
                 let mut out_bytes = vec![0u8; out_u16s * 2];
-                let row_u16s = (w as usize) * (planes as usize);
-
-                out_bytes
-                    .par_chunks_exact_mut(row_u16s * 2)
-                    .zip(rgba16.data.par_chunks_exact((w as usize) * 4))
-                    .for_each(|(dst_row, src_row)| {
-                        for x in 0..(w as usize) {
-                            let src = &src_row[x * 4..x * 4 + 4];
-                            let a16 = src[3];
-                            let (mut r, mut g, mut b) = (src[0], src[1], src[2]);
-                            if premul && a16 > 0 && a16 < 65535 {
-                                let a32 = a16 as u32;
-                                r = (((r as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                                g = (((g as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                                b = (((b as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                            }
-                            let r_ps = (((r as u32) * 32768 + 32767) / 65535) as u16;
-                            let g_ps = (((g as u32) * 32768 + 32767) / 65535) as u16;
-                            let b_ps = (((b as u32) * 32768 + 32767) / 65535) as u16;
-                            let base = x * (planes as usize) * 2;
-                            dst_row[base..base + 2].copy_from_slice(&r_ps.to_le_bytes());
-                            dst_row[base + 2..base + 4].copy_from_slice(&g_ps.to_le_bytes());
-                            dst_row[base + 4..base + 6].copy_from_slice(&b_ps.to_le_bytes());
-                            if has_alpha {
-                                let a_ps = (((a16 as u32) * 32768 + 32767) / 65535) as u16;
-                                dst_row[base + 6..base + 8].copy_from_slice(&a_ps.to_le_bytes());
-                            }
+                let is_hdr_tc = mode == MODE_16U_TONEMAPPED && embedded_icc.is_none() && (tc == 18 || tc == 16);
+                let input_table = is_hdr_tc.then(|| signal_lut(tc));
+                let ootf_table = if is_hdr_tc && tc == 18 { Some(hlg_tm_ootf_gain_lut()) } else { None };
+                let srgb_table = if is_hdr_tc { srgb_sqrt_lut_ps16() } else { &[] };
+                let result = render_rows(&img, planes as usize * 2, &mut out_bytes, |_, _, src, a16, dst| {
+                    let (r16, g16, b16) = if let Some(input) = input_table {
+                        let (sr, sg, sb) = linear_rgb(input, tc, src, a16, premul);
+                        let (lr, lg, lb) = if tc == 18 {
+                            let y_lum = (yr * sr + yg * sg + yb * sb).clamp(0.0, 1.0);
+                            let ootf = ootf_table.unwrap()[(y_lum.sqrt() * 65535.0 + 0.5) as usize];
+                            bt2100_shoulder_compress(sr * ootf, sg * ootf, sb * ootf, yr, yg, yb)
+                        } else {
+                            bt2100_shoulder_compress(sr, sg, sb, yr, yg, yb)
+                        };
+                        (
+                            linear_to_srgb_ps16_fast(srgb_table, lr),
+                            linear_to_srgb_ps16_fast(srgb_table, lg),
+                            linear_to_srgb_ps16_fast(srgb_table, lb),
+                        )
+                    } else {
+                        let (mut r, mut g, mut b) = (src[0], src[1], src[2]);
+                        if premul && a16 > 0 && a16 < 65535 {
+                            let a32 = a16 as u32;
+                            r = (((r as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
+                            g = (((g as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
+                            b = (((b as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
                         }
-                    });
+                        (
+                            r.div_ceil(2),
+                            g.div_ceil(2),
+                            b.div_ceil(2),
+                        )
+                    };
+
+                    dst[..2].copy_from_slice(&r16.to_le_bytes());
+                    dst[2..4].copy_from_slice(&g16.to_le_bytes());
+                    dst[4..6].copy_from_slice(&b16.to_le_bytes());
+                    if has_alpha {
+                        let a_ps = a16.div_ceil(2);
+                        dst[6..8].copy_from_slice(&a_ps.to_le_bytes());
+                    }
+                });
+                if result.is_err() { return -3; }
 
                 let icc = if embedded_icc.is_some() {
                     None
@@ -836,6 +685,8 @@ pub unsafe extern "C" fn sony_hif_decode(
             }
         };
 
+    drop(img);
+
     // Note: in 32-bit float linear mode, do NOT reuse an embedded gamma ICC; use the linear ICC.
     let icc_vec = if mode == MODE_32F_LINEAR_HDR {
         synthesized_icc.map(|s| s.to_vec())
@@ -843,11 +694,11 @@ pub unsafe extern "C" fn sony_hif_decode(
         embedded_icc.or_else(|| synthesized_icc.map(|s| s.to_vec()))
     };
 
-    let exif_vec = img.metadata.exif.clone().map(|mut e| {
+    let exif_vec = metadata.exif.map(|mut e| {
         patch_exif_orientation_to_1(&mut e);
         e
     });
-    let xmp_vec = img.metadata.xmp.clone();
+    let xmp_vec = metadata.xmp;
 
     let (pixel_ptr, pixel_len) = alloc_c_buf(pixel_bytes);
     let (icc_ptr, icc_len) = icc_vec.map_or((ptr::null_mut(), 0), alloc_c_buf);
@@ -873,14 +724,6 @@ pub unsafe extern "C" fn sony_hif_decode(
     0
 }
 
-unsafe fn free_c_buf(p: &mut *mut u8, len: &mut usize) {
-    if !(*p).is_null() && *len > 0 {
-        let _ = Vec::from_raw_parts(*p, *len, *len);
-    }
-    *p = ptr::null_mut();
-    *len = 0;
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn sony_hif_free(decoded: *mut SonyHifDecoded) {
     if decoded.is_null() {
@@ -896,6 +739,18 @@ pub unsafe extern "C" fn sony_hif_free(decoded: *mut SonyHifDecoded) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hlg_power_matches_powf() {
+        let table = hlg_power_table();
+        assert_eq!(hlg_power(table, 0.0), 0.0);
+        assert_eq!(hlg_power(table, 1e-8), 0.0);
+        for bits in ((1e-8_f32.to_bits() + 1)..=GAIN_END).step_by(997) {
+            let y = f32::from_bits(bits);
+            assert_eq!(hlg_power(table, y), y.powf(0.2));
+        }
+        assert_eq!(hlg_power(table, 2.0), 2.0_f32.powf(0.2));
+    }
 
     #[test]
     fn bt2100_16bit_tonemap_is_monotonic_neutral_and_hue_preserving() {

@@ -42,6 +42,8 @@ git clone https://github.com/AdobeDocs/photoshop-cpp-sdk sdk\photoshop-cpp-sdk
 
 Outputs are compiled under `*/build/` and packaged into `dist/`.
 
+Both modules use the local [heic-decoder](vendor/heic-decoder) source. For Sony SHIF files with linked HEVC previews, WIC and Photoshop can read a smaller image for preview requests. Full-size opens and JPG exports always use the primary image. See the [benchmark script](tests/measure.ps1) and [results in Chinese](tests/performance.zh-CN.md).
+
 ## License
 
 MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md).

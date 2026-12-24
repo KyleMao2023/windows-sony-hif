@@ -77,12 +77,12 @@ $pluginOut = Join-Path $buildDir 'SonyHifFormat.8bi'
     -luser32 -lws2_32 -luserenv -lbcrypt -lntdll -lsynchronization
 if ($LASTEXITCODE -ne 0) { throw "SonyHifFormat.8bi link failed ($LASTEXITCODE)" }
 
-& $gxxExe -O2 -std=c++17 `
+& $gxxExe -O2 -std=c++17 -municode `
     "-I$psInc1" "-I$psInc2" `
     (Join-Path $root 'test_ps_plugin.cpp') `
     -o (Join-Path $buildDir 'test_ps_plugin.exe') `
     -static -static-libgcc -static-libstdc++ `
-    -lmscms -luser32
+    -lmscms -luser32 -lbcrypt -lpsapi
 if ($LASTEXITCODE -ne 0) { throw "test_ps_plugin.exe link failed ($LASTEXITCODE)" }
 
 Write-Host "Built: $pluginOut" -ForegroundColor Green

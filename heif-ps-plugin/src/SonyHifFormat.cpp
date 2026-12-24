@@ -46,7 +46,7 @@ struct SonyHifDecoded {
 };
 
 int32_t sony_hif_probe(const uint8_t* input_ptr, size_t input_len, SonyHifProbe* out_probe);
-int32_t sony_hif_decode(const uint8_t* input_ptr, size_t input_len, uint32_t mode, SonyHifDecoded* out);
+int32_t sony_hif_decode(const uint8_t* input_ptr, size_t input_len, uint32_t mode, bool preview, SonyHifDecoded* out);
 void sony_hif_free(SonyHifDecoded* decoded);
 }
 
@@ -339,7 +339,8 @@ static int16 DoReadStart(FormatRecordPtr formatRecord, PluginGlobals* globals) {
     }
 
     PinSelfModuleOnce();
-    int32_t rc = sony_hif_decode(fileBytes.data(), fileBytes.size(), chosenMode, &globals->decoded);
+    int32_t rc = sony_hif_decode(fileBytes.data(), fileBytes.size(), chosenMode,
+                                 formatRecord->openForPreview != 0, &globals->decoded);
     if (rc != 0 || !globals->decoded.pixel_ptr) {
         sony_hif_free(&globals->decoded);
         return formatCannotRead;

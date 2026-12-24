@@ -1,8 +1,17 @@
-use heic_decoder::{ChromaUpsampling, ColorInfo, DecodedImage, RgbOptions};
-use rayon::prelude::*;
+use heic_decoder::{ChromaUpsampling, ColorInfo, DecodedImage, RgbOptions, Thumbnails};
+use std::ffi::c_void;
 use std::ptr;
 use std::slice;
 use std::sync::OnceLock;
+
+#[path = "../../../shared/buffer.rs"]
+mod buffer;
+#[path = "../../../shared/transfer.rs"]
+mod transfer;
+use buffer::{alloc_c_buf, free_c_buf};
+#[cfg(test)]
+use transfer::hlg_inv_oetf;
+use transfer::{linear_rgb, render_rows, signal_lut};
 
 #[repr(C)]
 pub struct HeifWicDecoded {
@@ -23,6 +32,7 @@ pub struct HeifWicProbed {
     pub bits_per_channel: u32,
     pub icc_ptr: *mut u8,
     pub icc_len: usize,
+    pub previews: *mut c_void,
 }
 
 #[inline]
@@ -33,32 +43,6 @@ fn linear_to_srgb(v: f32) -> f32 {
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     }
-}
-
-#[inline]
-fn hlg_inv_oetf(v: f32) -> f32 {
-    const A: f32 = 0.17883277;
-    const B: f32 = 1.0 - 4.0 * A;
-    const C: f32 = 0.55991073;
-    if v <= 0.5 {
-        (v * v) / 3.0
-    } else {
-        (((v - C) / A).exp() + B) / 12.0
-    }
-}
-
-#[inline]
-fn pq_eotf_sdr_norm(v: f32) -> f32 {
-    const M1: f32 = 2610.0 / 16384.0;
-    const M2: f32 = 2523.0 / 4096.0 * 128.0;
-    const C1: f32 = 3424.0 / 4096.0;
-    const C2: f32 = 2413.0 / 4096.0 * 32.0;
-    const C3: f32 = 2392.0 / 4096.0 * 32.0;
-    let vp = v.clamp(0.0, 1.0).powf(1.0 / M2);
-    let num = (vp - C1).max(0.0);
-    let den = (C2 - C3 * vp).max(1e-7);
-    let y = (num / den).powf(1.0 / M1);
-    y * (10000.0 / 203.0)
 }
 
 // Neutral desktop ITU-R BT.2100 / BT.2408 HLG viewing parameters:
@@ -73,15 +57,6 @@ const HLG_DIFFUSE_WHITE_LINEAR: f32 = 0.26496256;
 const BT2100_SHOULDER_KNEE: f32 = 0.30;
 const BT2100_SHOULDER_HEAD: f32 = 1.0 - BT2100_SHOULDER_KNEE;
 const BT2100_GAMUT_ANCHOR: f32 = 0.70;
-
-fn hlg_lut() -> &'static [f32] {
-    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
-    LUT.get_or_init(|| {
-        (0..=65535u32)
-            .map(|i| hlg_inv_oetf(i as f32 / 65535.0))
-            .collect()
-    })
-}
 
 fn hlg_ootf_gain_lut() -> &'static [f32] {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
@@ -182,7 +157,16 @@ fn linear_to_srgb_f255_fast(lut: &[f32], v: f32) -> f32 {
 
 #[inline(always)]
 fn dither_to_u8(val_255: f32, dither: f32) -> u8 {
-    (val_255 + dither).round().clamp(0.0, 255.0) as u8
+    // Round half up after the f32 dither, then saturate. f64 avoids rounding
+    // the f32 predecessor of 0.5 up to 1 when adding the bias.
+    (f64::from(val_255 + dither) + 0.5) as u8
+}
+
+// With no transfer/gamut change, v * 255/65535 = v/257. The Bayer
+// numerator is odd, so no sample is exactly on a half-integer boundary.
+#[inline(always)]
+fn dither_signal(v: u16, bias: u32) -> u8 {
+    ((u32::from(v) * 32 + bias) / (257 * 32)) as u8
 }
 
 #[inline(always)]
@@ -469,39 +453,6 @@ fn srgb_icc_profile() -> &'static [u8] {
     })
 }
 
-fn to_rgba16_with_fallback(img: &DecodedImage, ci_opt: Option<ColorInfo>) -> Option<heic_decoder::RgbaImage<u16>> {
-    img.to_rgba16()
-        .or_else(|_| {
-            let prev = ci_opt.unwrap_or(ColorInfo {
-                color_primaries: 2,
-                transfer_characteristics: 2,
-                matrix_coefficients: 6,
-                full_range: true,
-            });
-            let fallback = ColorInfo {
-                color_primaries: prev.color_primaries,
-                transfer_characteristics: prev.transfer_characteristics,
-                matrix_coefficients: 6,
-                full_range: prev.full_range,
-            };
-            img.to_rgba16_with_options(&RgbOptions {
-                color: Some(fallback),
-                upsampling: ChromaUpsampling::Bilinear,
-            })
-        })
-        .ok()
-}
-
-#[inline]
-fn srgb_to_linear(v: f32) -> f32 {
-    let v = v.clamp(0.0, 1.0);
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// Apply HDR tone-mapping (HLG / PQ) with neutral BT.2100 or ACES Filmic, convert gamut to target
 /// (Display P3 or sRGB), encode with sRGB TRC and 4x4 Bayer ordered dithering -> 32bppBGRA.
 fn tone_map_hdr_to_bgra8(
@@ -510,10 +461,9 @@ fn tone_map_hdr_to_bgra8(
     tone_map: u32,
     target_gamut: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let rgba16 = to_rgba16_with_fallback(img, Some(ci))?;
-    let w = rgba16.width as u32;
-    let h = rgba16.height as u32;
-    let premul = rgba16.premultiplied;
+    let w = img.width as u32;
+    let h = img.height as u32;
+    let premul = img.alpha.as_ref().is_some_and(|a| a.premultiplied);
     let cp = ci.color_primaries;
     let tc = ci.transfer_characteristics;
 
@@ -523,179 +473,110 @@ fn tone_map_hdr_to_bgra8(
         (0.2126_f32, 0.7152_f32, 0.0722_f32)
     };
     let use_aces = tone_map == HEIF_TONEMAP_ACES_FILMIC;
+    let is_hlg = tc == 18;
 
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-    const INV_65535: f32 = 1.0 / 65535.0;
-    let hlg_table = if tc == 18 { Some(hlg_lut()) } else { None };
-    let ootf_table = if tc == 18 && !use_aces {
+    let input_table = signal_lut(tc);
+    let ootf_table = if is_hlg && !use_aces {
         Some(hlg_ootf_gain_lut())
     } else {
         None
     };
     let srgb_table = srgb_sqrt_lut_255();
-    let row_stride_src = (w as usize) * 4;
-    let row_stride_dst = (w as usize) * 4;
 
-    out.par_chunks_exact_mut(row_stride_dst)
-        .zip(rgba16.data.par_chunks_exact(row_stride_src))
-        .enumerate()
-        .for_each(|(y, (dst_row, src_row))| {
-            let bayer_row = &BAYER_4X4[y & 3];
-            for x in 0..(w as usize) {
-                let src = &src_row[x * 4..x * 4 + 4];
-                let dst = &mut dst_row[x * 4..x * 4 + 4];
-                let a16 = src[3];
-                let no_premul = !(premul && a16 > 0 && a16 < 65535);
+    render_rows(img, 4, &mut out, |x, y, src, a16, dst| {
+        let (sr, sg, sb) = linear_rgb(input_table, tc, src, a16, premul);
+        let (lr, lg, lb) = if use_aces {
+            let gain = if is_hlg { 4.8_f32 } else { 1.15_f32 };
+            aces_filmic_tone_map(cp, target_gamut, sr * gain, sg * gain, sb * gain)
+        } else if is_hlg {
+            bt2100_hlg_tone_map(
+                ootf_table.unwrap(),
+                cp,
+                target_gamut,
+                yr,
+                yg,
+                yb,
+                sr,
+                sg,
+                sb,
+            )
+        } else {
+            let (pr, pg, pb) = convert_primaries_unclamped(cp, target_gamut, sr, sg, sb);
+            bt2100_shoulder_compress(pr, pg, pb, target_gamut)
+        };
 
-                let (sr, sg, sb, is_hlg) = match tc {
-                    18 if no_premul => {
-                        let tbl = hlg_table.unwrap();
-                        (
-                            tbl[src[0] as usize],
-                            tbl[src[1] as usize],
-                            tbl[src[2] as usize],
-                            true,
-                        )
-                    }
-                    18 => {
-                        let af = a16 as f32 * INV_65535;
-                        let r = (src[0] as f32 * INV_65535 / af).min(1.0);
-                        let g = (src[1] as f32 * INV_65535 / af).min(1.0);
-                        let b = (src[2] as f32 * INV_65535 / af).min(1.0);
-                        (hlg_inv_oetf(r), hlg_inv_oetf(g), hlg_inv_oetf(b), true)
-                    }
-                    16 => {
-                        let mut r = src[0] as f32 * INV_65535;
-                        let mut g = src[1] as f32 * INV_65535;
-                        let mut b = src[2] as f32 * INV_65535;
-                        if !no_premul {
-                            let af = a16 as f32 * INV_65535;
-                            r = (r / af).min(1.0);
-                            g = (g / af).min(1.0);
-                            b = (b / af).min(1.0);
-                        }
-                        (
-                            pq_eotf_sdr_norm(r),
-                            pq_eotf_sdr_norm(g),
-                            pq_eotf_sdr_norm(b),
-                            false,
-                        )
-                    }
-                    _ => unreachable!(),
-                };
-
-                let (lr, lg, lb) = if use_aces {
-                    let gain = if is_hlg { 4.8_f32 } else { 1.15_f32 };
-                    aces_filmic_tone_map(cp, target_gamut, sr * gain, sg * gain, sb * gain)
-                } else if is_hlg {
-                    bt2100_hlg_tone_map(
-                        ootf_table.unwrap(),
-                        cp,
-                        target_gamut,
-                        yr,
-                        yg,
-                        yb,
-                        sr,
-                        sg,
-                        sb,
-                    )
-                } else {
-                    let (pr, pg, pb) = convert_primaries_unclamped(cp, target_gamut, sr, sg, sb);
-                    bt2100_shoulder_compress(pr, pg, pb, target_gamut)
-                };
-
-                let d = bayer_row[x & 3];
-                dst[0] = dither_to_u8(linear_to_srgb_f255_fast(srgb_table, lb), d);
-                dst[1] = dither_to_u8(linear_to_srgb_f255_fast(srgb_table, lg), d);
-                dst[2] = dither_to_u8(linear_to_srgb_f255_fast(srgb_table, lr), d);
-                dst[3] = ((a16 as u32 * 255 + 32767) / 65535) as u8;
-            }
-        });
+        let d = BAYER_4X4[y & 3][x & 3];
+        dst[0] = dither_to_u8(linear_to_srgb_f255_fast(srgb_table, lb), d);
+        dst[1] = dither_to_u8(linear_to_srgb_f255_fast(srgb_table, lg), d);
+        dst[2] = dither_to_u8(linear_to_srgb_f255_fast(srgb_table, lr), d);
+        dst[3] = ((a16 as u32 * 255 + 32767) / 65535) as u8;
+    })
+    .ok()?;
 
     Some((w, h, out))
 }
 
-/// Convert high-bit-depth RGBA16 to dithered 8-bit/ch BGRA8 (32bppBGRA).
+/// Convert high-bit-depth image to dithered 8-bit/ch BGRA8 (32bppBGRA) row-by-row.
 /// When `src_cp` requires a primaries transform into `target_gamut`, converts in linear light.
-fn rgba16_to_bgra8_dithered(
-    rgba: &heic_decoder::RgbaImage<u16>,
+fn render_16_to_bgra8_dithered(
+    img: &DecodedImage,
     src_cp: Option<u16>,
     target_gamut: u32,
-) -> Vec<u8> {
-    let w = rgba.width as usize;
-    let h = rgba.height as usize;
+) -> Option<(u32, u32, Vec<u8>)> {
+    let w = img.width;
+    let h = img.height;
     let mut out = vec![0u8; w * h * 4];
-    let premul = rgba.premultiplied;
-    const SCALE_255: f32 = 255.0 / 65535.0;
-    const INV_65535: f32 = 1.0 / 65535.0;
+    let premul = img.alpha.as_ref().is_some_and(|a| a.premultiplied);
     let needs_gamut_convert = match (src_cp, target_gamut) {
         (Some(9), _) => true,
         (Some(12), HEIF_GAMUT_SRGB) => true,
         _ => false,
     };
-    let srgb_table = if needs_gamut_convert {
-        Some(srgb_sqrt_lut_255())
-    } else {
-        None
-    };
+    let srgb_in = needs_gamut_convert.then(|| signal_lut(13));
+    let srgb_out = needs_gamut_convert.then(srgb_sqrt_lut_255);
     let cp_val = src_cp.unwrap_or(1);
 
-    out.par_chunks_exact_mut(w * 4)
-        .zip(rgba.data.par_chunks_exact(w * 4))
-        .enumerate()
-        .for_each(|(y, (dst_row, src_row))| {
-            let bayer_row = &BAYER_4X4[y & 3];
-            for x in 0..w {
-                let src = &src_row[x * 4..x * 4 + 4];
-                let dst = &mut dst_row[x * 4..x * 4 + 4];
-                let a16 = src[3];
-                let (mut r_u16, mut g_u16, mut b_u16) = (src[0], src[1], src[2]);
-                if premul && a16 > 0 && a16 < 65535 {
-                    let a32 = a16 as u32;
-                    r_u16 = (((r_u16 as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                    g_u16 = (((g_u16 as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                    b_u16 = (((b_u16 as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
-                }
+    render_rows(img, 4, &mut out, |x, y, src, a16, dst| {
+        let (mut r_u16, mut g_u16, mut b_u16) = (src[0], src[1], src[2]);
+        if premul && a16 > 0 && a16 < 65535 {
+            let a32 = a16 as u32;
+            r_u16 = (((r_u16 as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
+            g_u16 = (((g_u16 as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
+            b_u16 = (((b_u16 as u32) * 65535 + a32 / 2) / a32).min(65535) as u16;
+        }
 
-                let d = bayer_row[x & 3];
-                if let Some(tbl) = srgb_table {
-                    let lr = srgb_to_linear(r_u16 as f32 * INV_65535);
-                    let lg = srgb_to_linear(g_u16 as f32 * INV_65535);
-                    let lb = srgb_to_linear(b_u16 as f32 * INV_65535);
-                    let (pr, pg, pb) = convert_primaries_linear(cp_val, target_gamut, lr, lg, lb);
-                    dst[0] = dither_to_u8(linear_to_srgb_f255_fast(tbl, pb), d);
-                    dst[1] = dither_to_u8(linear_to_srgb_f255_fast(tbl, pg), d);
-                    dst[2] = dither_to_u8(linear_to_srgb_f255_fast(tbl, pr), d);
-                } else {
-                    dst[0] = dither_to_u8(b_u16 as f32 * SCALE_255, d);
-                    dst[1] = dither_to_u8(g_u16 as f32 * SCALE_255, d);
-                    dst[2] = dither_to_u8(r_u16 as f32 * SCALE_255, d);
-                }
-                dst[3] = ((a16 as u32 * 255 + 32767) / 65535) as u8;
-            }
-        });
-    out
+        let d = BAYER_4X4[y & 3][x & 3];
+        if let (Some(in_lut), Some(out_lut)) = (srgb_in, srgb_out) {
+            let lr = in_lut[r_u16 as usize];
+            let lg = in_lut[g_u16 as usize];
+            let lb = in_lut[b_u16 as usize];
+            let (pr, pg, pb) = convert_primaries_linear(cp_val, target_gamut, lr, lg, lb);
+            dst[0] = dither_to_u8(linear_to_srgb_f255_fast(out_lut, pb), d);
+            dst[1] = dither_to_u8(linear_to_srgb_f255_fast(out_lut, pg), d);
+            dst[2] = dither_to_u8(linear_to_srgb_f255_fast(out_lut, pr), d);
+        } else {
+            let bias = ((d * 32.0 + 16.0) as u32) * 257;
+            dst[0] = dither_signal(b_u16, bias);
+            dst[1] = dither_signal(g_u16, bias);
+            dst[2] = dither_signal(r_u16, bias);
+        }
+        dst[3] = ((a16 as u32 * 255 + 32767) / 65535) as u8;
+    })
+    .ok()?;
+
+    Some((w as u32, h as u32, out))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn heif_wic_decode_ex(
-    input_ptr: *const u8,
-    input_len: usize,
+unsafe fn encode_decoded_image(
+    mut img: DecodedImage,
     tone_map: u32,
     target_gamut: u32,
     out: *mut HeifWicDecoded,
 ) -> i32 {
-    if input_ptr.is_null() || input_len == 0 || out.is_null() {
-        return -1;
-    }
-
-    let bytes = slice::from_raw_parts(input_ptr, input_len);
-    let Ok(img) = heic_decoder::decode(bytes) else {
-        return -2;
-    };
 
     let is_high_bpc = img.bit_depth_luma > 8 || img.bit_depth_chroma > 8;
-    let embedded_icc = img.metadata.icc_profile.clone();
+    let embedded_icc = img.metadata.icc_profile.take();
     let ci_opt = img.color_info;
 
     let is_hdr_tc = embedded_icc.is_none()
@@ -715,12 +596,13 @@ pub unsafe extern "C" fn heif_wic_decode_ex(
         _ => false,
     };
 
-    let (w, h, bpc_out, mut bgra, synthesized_icc): (u32, u32, u32, Vec<u8>, Option<&'static [u8]>) =
+    let (w, h, bpc_out, bgra, synthesized_icc): (u32, u32, u32, Vec<u8>, Option<&'static [u8]>) =
         if is_hdr_tc {
             let ci = ci_opt.unwrap();
             let Some((w, h, buf)) = tone_map_hdr_to_bgra8(&img, ci, tone_map, target_gamut) else {
                 return -3;
             };
+            drop(img);
             let icc = if target_gamut == HEIF_GAMUT_SRGB {
                 Some(srgb_icc_profile())
             } else {
@@ -731,10 +613,10 @@ pub unsafe extern "C" fn heif_wic_decode_ex(
             };
             (w, h, 8, buf, icc)
         } else if is_high_bpc || needs_sdr_gamut_convert {
-            let Some(rgba16) = to_rgba16_with_fallback(&img, ci_opt) else {
+            let Some((w, h, buf)) = render_16_to_bgra8_dithered(&img, cp_no_icc, target_gamut) else {
                 return -3;
             };
-            let buf = rgba16_to_bgra8_dithered(&rgba16, cp_no_icc, target_gamut);
+            drop(img);
             let icc = if target_gamut == HEIF_GAMUT_SRGB {
                 Some(srgb_icc_profile())
             } else {
@@ -743,7 +625,7 @@ pub unsafe extern "C" fn heif_wic_decode_ex(
                     _ => None,
                 }
             };
-            (rgba16.width as u32, rgba16.height as u32, 8, buf, icc)
+            (w, h, 8, buf, icc)
         } else {
             let rgba_res = img.to_rgba8().or_else(|_| {
                 let prev = ci_opt.unwrap_or(ColorInfo {
@@ -805,19 +687,9 @@ pub unsafe extern "C" fn heif_wic_decode_ex(
             (w, h, 8, rgba.data, icc)
         };
 
-    let bgra_len = bgra.len();
-    let bgra_ptr = bgra.as_mut_ptr();
-    std::mem::forget(bgra);
-
+    let (bgra_ptr, bgra_len) = alloc_c_buf(bgra);
     let icc_vec = embedded_icc.or_else(|| synthesized_icc.map(|s| s.to_vec()));
-    let (icc_ptr, icc_len) = if let Some(mut icc) = icc_vec {
-        let len = icc.len();
-        let ptr = icc.as_mut_ptr();
-        std::mem::forget(icc);
-        (ptr, len)
-    } else {
-        (ptr::null_mut(), 0)
-    };
+    let (icc_ptr, icc_len) = icc_vec.map_or((ptr::null_mut(), 0), alloc_c_buf);
 
     let bpp = if bpc_out == 16 { 8 } else { 4 };
     *out = HeifWicDecoded {
@@ -832,6 +704,51 @@ pub unsafe extern "C" fn heif_wic_decode_ex(
     };
 
     0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn heif_wic_decode_ex(
+    input_ptr: *const u8,
+    input_len: usize,
+    tone_map: u32,
+    target_gamut: u32,
+    out: *mut HeifWicDecoded,
+) -> i32 {
+    if input_ptr.is_null() || input_len == 0 || out.is_null() {
+        return -1;
+    }
+
+    let bytes = slice::from_raw_parts(input_ptr, input_len);
+    let Ok(img) = heic_decoder::decode(bytes) else {
+        return -2;
+    };
+
+    encode_decoded_image(img, tone_map, target_gamut, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn heif_wic_has_thumbnail(input_ptr: *const u8, input_len: usize) -> bool {
+    if input_ptr.is_null() || input_len < 12 {
+        return false;
+    }
+    let bytes = slice::from_raw_parts(input_ptr, input_len);
+    heic_decoder::has_thumbnail_header(bytes)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn heif_wic_preview(
+    previews: *const c_void,
+    large: bool,
+    out: *mut HeifWicDecoded,
+) -> i32 {
+    if previews.is_null() || out.is_null() {
+        return -1;
+    }
+    let thumbs = &*(previews as *const Thumbnails);
+    let Some(img) = thumbs.decode(large) else {
+        return -2;
+    };
+    encode_decoded_image(img, HEIF_TONEMAP_BT2100, HEIF_GAMUT_SRGB, out)
 }
 
 #[no_mangle]
@@ -860,34 +777,26 @@ pub unsafe extern "C" fn heif_wic_probe(
     }
 
     let bytes = slice::from_raw_parts(input_ptr, input_len);
-    let Ok(info) = heic_decoder::probe(bytes) else {
+    let Ok((info, meta, thumbs)) = heic_decoder::inspect(bytes) else {
         return -2;
     };
     if info.width == 0 || info.height == 0 {
         return -2;
     }
 
-    let icc_vec = match heic_decoder::read_metadata(bytes) {
-        Ok(meta) => {
-            if let Some(icc) = meta.icc_profile {
-                Some(icc)
-            } else {
-                match meta.color_info.map(|c| c.color_primaries) {
-                    Some(9) | Some(12) => Some(display_p3_icc_profile().to_vec()),
-                    _ => None,
-                }
-            }
-        }
-        Err(_) => None,
-    };
-
-    let (icc_ptr, icc_len) = if let Some(mut icc) = icc_vec {
-        let len = icc.len();
-        let ptr = icc.as_mut_ptr();
-        std::mem::forget(icc);
-        (ptr, len)
+    let icc_vec = if let Some(icc) = meta.icc_profile {
+        Some(icc)
     } else {
-        (ptr::null_mut(), 0)
+        match meta.color_info.map(|c| c.color_primaries) {
+            Some(9) | Some(12) => Some(display_p3_icc_profile().to_vec()),
+            _ => None,
+        }
+    };
+    let (icc_ptr, icc_len) = icc_vec.map_or((ptr::null_mut(), 0), alloc_c_buf);
+    let previews = if thumbs.is_empty() {
+        ptr::null_mut()
+    } else {
+        Box::into_raw(Box::new(thumbs)).cast::<c_void>()
     };
 
     *out = HeifWicProbed {
@@ -896,6 +805,7 @@ pub unsafe extern "C" fn heif_wic_probe(
         bits_per_channel: 8,
         icc_ptr,
         icc_len,
+        previews,
     };
 
     0
@@ -907,10 +817,10 @@ pub unsafe extern "C" fn heif_wic_probe_free(probed: *mut HeifWicProbed) {
         return;
     }
     let p = &mut *probed;
-    if !p.icc_ptr.is_null() && p.icc_len > 0 {
-        let _ = Vec::from_raw_parts(p.icc_ptr, p.icc_len, p.icc_len);
-        p.icc_ptr = ptr::null_mut();
-        p.icc_len = 0;
+    free_c_buf(&mut p.icc_ptr, &mut p.icc_len);
+    if !p.previews.is_null() {
+        drop(Box::from_raw(p.previews.cast::<Thumbnails>()));
+        p.previews = ptr::null_mut();
     }
 }
 
@@ -920,21 +830,26 @@ pub unsafe extern "C" fn heif_wic_free(decoded: *mut HeifWicDecoded) {
         return;
     }
     let d = &mut *decoded;
-    if !d.bgra_ptr.is_null() && d.bgra_len > 0 {
-        let _ = Vec::from_raw_parts(d.bgra_ptr, d.bgra_len, d.bgra_len);
-        d.bgra_ptr = ptr::null_mut();
-        d.bgra_len = 0;
-    }
-    if !d.icc_ptr.is_null() && d.icc_len > 0 {
-        let _ = Vec::from_raw_parts(d.icc_ptr, d.icc_len, d.icc_len);
-        d.icc_ptr = ptr::null_mut();
-        d.icc_len = 0;
-    }
+    free_c_buf(&mut d.bgra_ptr, &mut d.bgra_len);
+    free_c_buf(&mut d.icc_ptr, &mut d.icc_len);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dither_matches_float_reference() {
+        for d in BAYER_4X4.into_iter().flatten() {
+            let bias = ((d * 32.0 + 16.0) as u32) * 257;
+            for v in 0..=u16::MAX {
+                let scaled = f32::from(v) * (255.0 / 65535.0);
+                let expected = (scaled + d).round().clamp(0.0, 255.0) as u8;
+                assert_eq!(dither_signal(v, bias), expected);
+                assert_eq!(dither_to_u8(scaled, d), expected);
+            }
+        }
+    }
 
     #[test]
     fn bt2100_neutral_curve_is_monotonic_accurate_and_preserves_warm_hue() {

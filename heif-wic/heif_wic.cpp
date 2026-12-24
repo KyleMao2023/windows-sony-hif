@@ -27,8 +27,11 @@ struct HeifWicProbed {
     uint32_t bits_per_channel;
     uint8_t* icc_ptr;
     size_t icc_len;
+    void* previews;
 };
 
+bool heif_wic_has_thumbnail(const uint8_t* data, size_t len);
+int32_t heif_wic_preview(const void* previews, bool large, HeifWicDecoded* out);
 int32_t heif_wic_probe(const uint8_t* input_ptr, size_t input_len, HeifWicProbed* out);
 void heif_wic_probe_free(HeifWicProbed* probed);
 int32_t heif_wic_decode(const uint8_t* input_ptr, size_t input_len, HeifWicDecoded* out);
@@ -196,20 +199,43 @@ struct LazyImageState {
     }
 };
 
+// Preview bitstreams are owned by probed, even after EnsureDecoded frees raw_bytes.
+// The bitmap owns its own pixel copy and can outlive the decoder and its frame.
+static HRESULT ReadPreview(const LazyImageState& state, bool large, IWICBitmapSource** out) {
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    const HRESULT unavailable = large ? WINCODEC_ERR_UNSUPPORTEDOPERATION : WINCODEC_ERR_CODECNOTHUMBNAIL;
+    if (!state.probed.previews) return unavailable;
+    PinSelfModuleOnce();
+    HeifWicDecoded preview = {};
+    if (heif_wic_preview(state.probed.previews, large, &preview) != 0) return unavailable;
+    IWICImagingFactory* factory = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) {
+        IWICBitmap* bitmap = nullptr;
+        hr = factory->CreateBitmapFromMemory(preview.width, preview.height, GUID_WICPixelFormat32bppBGRA,
+                                            preview.stride, (UINT)preview.bgra_len, preview.bgra_ptr, &bitmap);
+        if (SUCCEEDED(hr)) *out = bitmap;
+        factory->Release();
+    }
+    heif_wic_free(&preview);
+    return hr;
+}
+
 static bool IsBrand(const uint8_t* b, const char* tag) {
     return memcmp(b, tag, 4) == 0;
 }
 
-static bool CheckHeifStreamHeader(IStream* pStream) {
+static bool CheckHeifStreamHeader(IStream* pStream, bool* thumbnail = nullptr) {
     if (!pStream) return false;
     LARGE_INTEGER zero = {};
     ULARGE_INTEGER oldPos = {};
     if (FAILED(pStream->Seek(zero, STREAM_SEEK_CUR, &oldPos))) return false;
     if (FAILED(pStream->Seek(zero, STREAM_SEEK_SET, NULL))) return false;
 
-    uint8_t buf[64] = {};
+    uint8_t buf[4096];
     ULONG readBytes = 0;
-    HRESULT hr = pStream->Read(buf, sizeof(buf), &readBytes);
+    HRESULT hr = pStream->Read(buf, thumbnail ? sizeof(buf) : 64, &readBytes);
 
     LARGE_INTEGER restorePos;
     restorePos.QuadPart = (LONGLONG)oldPos.QuadPart;
@@ -218,6 +244,7 @@ static bool CheckHeifStreamHeader(IStream* pStream) {
     if (FAILED(hr) || readBytes < 12) return false;
     if (!IsBrand(buf + 4, "ftyp")) return false;
 
+    if (thumbnail) *thumbnail = heif_wic_has_thumbnail(buf, readBytes);
     const uint8_t* major = buf + 8;
     if (IsBrand(major, "heic") || IsBrand(major, "heix") ||
         IsBrand(major, "hevc") || IsBrand(major, "hevx")) {
@@ -399,8 +426,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetThumbnail(IWICBitmapSource** ppIThumbnail) override {
-        if (ppIThumbnail) *ppIThumbnail = NULL;
-        return WINCODEC_ERR_CODECNOTHUMBNAIL;
+        return ReadPreview(*m_state, false, ppIThumbnail);
     }
 };
 
@@ -438,13 +464,15 @@ public:
 
     HRESULT STDMETHODCALLTYPE QueryCapability(IStream* pIStream, DWORD* pdwCapability) override {
         if (!pIStream || !pdwCapability) return E_INVALIDARG;
-        if (!CheckHeifStreamHeader(pIStream)) {
+        bool thumbnail = false;
+        if (!CheckHeifStreamHeader(pIStream, &thumbnail)) {
             *pdwCapability = 0;
             return WINCODEC_ERR_BADHEADER;
         }
         *pdwCapability = WICBitmapDecoderCapabilityCanDecodeAllImages |
                          WICBitmapDecoderCapabilityCanDecodeSomeImages |
                          WICBitmapDecoderCapabilitySameEncoder;
+        if (thumbnail) *pdwCapability |= WICBitmapDecoderCapabilityCanDecodeThumbnail;
         return S_OK;
     }
 
@@ -503,8 +531,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetPreview(IWICBitmapSource** ppIBitmapSource) override {
-        if (ppIBitmapSource) *ppIBitmapSource = NULL;
-        return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        return GetEmbedded(true, ppIBitmapSource);
     }
 
     HRESULT STDMETHODCALLTYPE GetColorContexts(UINT cCount, IWICColorContext** ppIColorContexts, UINT* pcActualCount) override {
@@ -516,8 +543,16 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetThumbnail(IWICBitmapSource** ppIThumbnail) override {
-        if (ppIThumbnail) *ppIThumbnail = NULL;
-        return WINCODEC_ERR_CODECNOTHUMBNAIL;
+        return GetEmbedded(false, ppIThumbnail);
+    }
+
+    HRESULT GetEmbedded(bool large, IWICBitmapSource** out) {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        EnterCriticalSection(&m_cs);
+        auto state = m_state;
+        LeaveCriticalSection(&m_cs);
+        return state ? ReadPreview(*state, large, out) : WINCODEC_ERR_NOTINITIALIZED;
     }
 
     HRESULT STDMETHODCALLTYPE GetFrameCount(UINT* pCount) override {

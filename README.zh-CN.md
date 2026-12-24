@@ -42,6 +42,8 @@ git clone https://github.com/AdobeDocs/photoshop-cpp-sdk sdk\photoshop-cpp-sdk
 
 编译产物位于各模块 `build/` 目录，打包后的 Release 压缩包生成在 `dist/`。
 
+两个模块共用仓库中的 [heic-decoder 源码](vendor/heic-decoder)。对于含有关联 HEVC 预览的 Sony SHIF 文件，WIC 和 Photoshop 可以按需读取内嵌小图。正常打开和 JPG 导出始终使用主图。详见[性能实测与复测方法](tests/performance.zh-CN.md)。
+
 ## 开源许可
 
 MIT License —— 详见 [LICENSE](LICENSE) 与 [THIRD_PARTY.md](THIRD_PARTY.md)。

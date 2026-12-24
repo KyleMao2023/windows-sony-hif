@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <string>
 #include <vector>
+#include <new>
+#include <utility>
 
 extern "C" {
 struct HeifWicDecoded {
@@ -49,6 +51,63 @@ struct DecodedGuard {
     HeifWicDecoded data = {};
     ~DecodedGuard() {
         heif_wic_free(&data);
+    }
+};
+
+// Expose the Rust-owned buffer to WIC without allocating a second full bitmap.
+// Scaler and encoder retain ordinary COM references while reading scanlines.
+class DecodedSource final : public IWICBitmapSource {
+    LONG refs = 1;
+    DecodedGuard owner;
+public:
+    explicit DecodedSource(DecodedGuard& decoded) {
+        owner.data = std::exchange(decoded.data, HeifWicDecoded{});
+    }
+    const HeifWicDecoded& image() const { return owner.data; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != IID_IUnknown && id != IID_IWICBitmapSource) return E_NOINTERFACE;
+        *out = static_cast<IWICBitmapSource*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = InterlockedDecrement(&refs);
+        if (!n) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE GetSize(UINT* w, UINT* h) override {
+        if (!w || !h) return E_INVALIDARG;
+        *w = image().width;
+        *h = image().height;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID* fmt) override {
+        if (!fmt) return E_INVALIDARG;
+        *fmt = GUID_WICPixelFormat32bppBGRA;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetResolution(double* x, double* y) override {
+        if (!x || !y) return E_INVALIDARG;
+        // Match the unspecified density of CreateBitmapFromMemory.
+        *x = *y = 0.0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CopyPalette(IWICPalette*) override { return WINCODEC_ERR_PALETTEUNAVAILABLE; }
+    HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect* rect, UINT stride, UINT size, BYTE* dst) override {
+        const auto& img = image();
+        WICRect r = rect ? *rect : WICRect{0, 0, (INT)img.width, (INT)img.height};
+        if (!dst || r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 ||
+            (size_t)r.X + r.Width > img.width || (size_t)r.Y + r.Height > img.height) return E_INVALIDARG;
+        size_t row = (size_t)r.Width * 4;
+        if (stride < row) return E_INVALIDARG;
+        if ((size_t)(r.Height - 1) * stride + row > size) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        const BYTE* src = img.bgra_ptr + (size_t)r.Y * img.stride + (size_t)r.X * 4;
+        for (INT y = 0; y < r.Height; ++y)
+            memcpy(dst + (size_t)y * stride, src + (size_t)y * img.stride, row);
+        return S_OK;
     }
 };
 
@@ -146,26 +205,19 @@ static bool ExportOneFile(
         return false;
     }
 
-    IWICBitmap* srcBitmap = NULL;
-    HRESULT hr = factory->CreateBitmapFromMemory(
-        decoded.data.width,
-        decoded.data.height,
-        GUID_WICPixelFormat32bppBGRA,
-        decoded.data.stride,
-        (UINT)decoded.data.bgra_len,
-        decoded.data.bgra_ptr,
-        &srcBitmap);
-    if (FAILED(hr)) {
+    auto* srcBitmap = new (std::nothrow) DecodedSource(decoded);
+    if (!srcBitmap) {
         err = L"创建 WIC 位图失败。";
         return false;
     }
-
+    const auto& image = srcBitmap->image();
+    HRESULT hr = S_OK;
     IWICBitmapSource* encodeSource = srcBitmap;
     IWICBitmapScaler* scaler = NULL;
 
     if (opt.scalePercent != 100) {
-        UINT dstW = (UINT)(((uint64_t)decoded.data.width * opt.scalePercent + 50) / 100);
-        UINT dstH = (UINT)(((uint64_t)decoded.data.height * opt.scalePercent + 50) / 100);
+        UINT dstW = (UINT)(((uint64_t)image.width * opt.scalePercent + 50) / 100);
+        UINT dstH = (UINT)(((uint64_t)image.height * opt.scalePercent + 50) / 100);
         if (dstW == 0) dstW = 1;
         if (dstH == 0) dstH = 1;
 
@@ -218,10 +270,10 @@ static bool ExportOneFile(
         hr = frame->Initialize(props);
         if (FAILED(hr)) { err = L"初始化 JPEG 帧失败。"; break; }
 
-        if (decoded.data.icc_ptr && decoded.data.icc_len > 0) {
+        if (image.icc_ptr && image.icc_len > 0) {
             if (SUCCEEDED(factory->CreateColorContext(&colorCtx))) {
                 if (SUCCEEDED(colorCtx->InitializeFromMemory(
-                        decoded.data.icc_ptr, (UINT)decoded.data.icc_len))) {
+                        image.icc_ptr, (UINT)image.icc_len))) {
                     frame->SetColorContexts(1, &colorCtx);
                 }
             }

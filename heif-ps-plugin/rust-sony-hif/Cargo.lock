@@ -36,8 +36,6 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "heic-decoder"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c012c388f9a8e5f2e611d67cfca513d4735fd298b648a9c5a61859e34d9bcf"
 dependencies = [
  "rayon",
  "thiserror",
@@ -86,7 +84,6 @@ name = "sony_hif"
 version = "0.1.0"
 dependencies = [
  "heic-decoder",
- "rayon",
 ]
 
 [[package]]

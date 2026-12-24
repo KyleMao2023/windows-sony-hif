@@ -48,7 +48,7 @@ if ($LASTEXITCODE -ne 0) { throw "heif_wic.dll link failed ($LASTEXITCODE)" }
     (Join-Path $root 'test_heif_local.cpp') `
     -o (Join-Path $buildDir 'test_heif_local.exe') `
     -static -static-libgcc -static-libstdc++ `
-    -lwindowscodecs -lole32 -luuid -lshlwapi
+    -lwindowscodecs -lole32 -luuid -lshlwapi -lbcrypt -lpsapi
 if ($LASTEXITCODE -ne 0) { throw "test_heif_local.exe link failed ($LASTEXITCODE)" }
 
 & $gxxExe -O2 -std=c++17 -municode `

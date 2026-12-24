@@ -20,6 +20,9 @@ function New-ReleaseZip([string]$zipPath, [string]$stagingName, [hashtable]$file
     $stage = Join-Path $root "build\stage-$stagingName"
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    foreach ($license in 'LICENSE-MIT','LICENSE-APACHE') {
+        $files["vendor/heic-decoder/$license"] = Join-Path $root "vendor/heic-decoder/$license"
+    }
     foreach ($kv in $files.GetEnumerator()) {
         $dst = Join-Path $stage $kv.Key
         $parent = Split-Path -Parent $dst

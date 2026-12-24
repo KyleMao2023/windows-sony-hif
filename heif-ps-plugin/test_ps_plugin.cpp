@@ -8,9 +8,11 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <wchar.h>
 #include <vector>
 #include <map>
 #include <algorithm>
+#include "../tests/perf.h"
 
 #include "PITypes.h"
 #include "PIGeneral.h"
@@ -136,6 +138,7 @@ static void run_case(PFN_PluginMain pMain, const wchar_t* path, uint32_t mode, b
     pMain(formatSelectorReadStart, &fr, &data, &res);
     QueryPerformanceCounter(&t1);
     double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+    double peak = peakMiB(), copyMs = 0;
 
     g_capturedExif.clear();
     g_capturedXmp.clear();
@@ -143,7 +146,10 @@ static void run_case(PFN_PluginMain pMain, const wchar_t* path, uint32_t mode, b
     if (res == noErr) {
         size_t pxBytes = (size_t)fr.imageSize32.h * (size_t)fr.imageSize32.v * (size_t)fr.planes * (size_t)((fr.depth + 7) / 8);
         g_fullImage.assign(pxBytes, 0);
+        QueryPerformanceCounter(&t0);
         pMain(formatSelectorReadContinue, &fr, &data, &res);
+        QueryPerformanceCounter(&t1);
+        copyMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
     }
 
     int16 contRes = res;
@@ -164,11 +170,23 @@ static void run_case(PFN_PluginMain pMain, const wchar_t* path, uint32_t mode, b
     printf("%ls [mode=%u%s]: filter=%d start+cont=%d (%.1fms) %dx%d depth=%d mode=%d planes=%d maxVal=%d icc=%dB(valid=%d) exif=%zuB\n",
         wcsrchr(path, L'\\') ? wcsrchr(path, L'\\') + 1 : path,
         mode, useRevert ? "" : " preview",
-        filterRes, contRes, ms,
+        filterRes, contRes, ms + copyMs,
         fr.imageSize32.h, fr.imageSize32.v, fr.depth, fr.imageMode, fr.planes, fr.maxValue,
         fr.iCCprofileSize, iccValid, g_capturedExif.size());
 
     if (contRes == noErr && !g_fullImage.empty()) {
+        printf("  start_ms=%.3f continue_ms=%.3f peak_mib=%.1f", ms, copyMs, peak);
+        if (getenv("HIF_CHECK_OUTPUT")) {
+            TestDigest digest;
+            digest.add(g_fullImage.data(), g_fullImage.size());
+            if (fr.iCCprofileData) {
+                const auto& bytes = reinterpret_cast<MockHandle*>(fr.iCCprofileData)->bytes;
+                digest.add(bytes.data(), bytes.size());
+            }
+            digest.add(g_capturedExif.data(), g_capturedExif.size());
+            digest.add(g_capturedXmp.data(), g_capturedXmp.size());
+            digest.print();
+        } else printf("\n");
         size_t x = (size_t)fr.imageSize32.h / 2;
         size_t y = (size_t)fr.imageSize32.v / 10;
         size_t idx = (y * (size_t)fr.imageSize32.h + x) * (size_t)fr.planes;
@@ -188,7 +206,7 @@ static void run_case(PFN_PluginMain pMain, const wchar_t* path, uint32_t mode, b
     if (fr.revertInfo) MockDisposeProc(fr.revertInfo);
 }
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     HMODULE hMod = LoadLibraryW(L"SonyHifFormat.8bi");
     if (!hMod) {
         printf("LoadLibrary failed: %lu\n", GetLastError());
@@ -199,13 +217,15 @@ int main(int argc, char** argv) {
         printf("GetProcAddress(PluginMain) failed\n");
         return 1;
     }
-    for (int i = 1; i < argc; ++i) {
-        wchar_t wp[MAX_PATH];
-        MultiByteToWideChar(CP_UTF8, 0, argv[i], -1, wp, MAX_PATH);
-        run_case(pMain, wp, 0, true);
-        run_case(pMain, wp, 1, true);
-        run_case(pMain, wp, 2, true);
-        run_case(pMain, wp, 1, false);
+    int mode = -1;
+    if (argc > 1 && wcsncmp(argv[1], L"--mode=", 7) == 0) {
+        if (argc < 3 || wcslen(argv[1]) != 8) return 2;
+        mode = argv[1][7] - L'0';
+        if (mode < 0 || mode > 3) return 2;
+    }
+    for (int i = mode < 0 ? 1 : 2; i < argc; ++i) {
+        for (int m = 0; m <= 3; ++m)
+            if (mode < 0 || mode == m) run_case(pMain, argv[i], m == 3 ? 1 : m, m != 3);
     }
     return 0;
 }
