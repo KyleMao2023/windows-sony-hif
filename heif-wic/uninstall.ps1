@@ -5,9 +5,11 @@ $destDir = 'C:\Program Files\CustomHeifWic'
 $destDll = Join-Path $destDir 'heif_wic.dll'
 
 foreach ($ext in @('.hif', '.heif', '.heic')) {
-    $menuRoot = "HKLM:\SOFTWARE\Classes\SystemFileAssociations\$ext\shell\SonyHifExportJpg"
-    if (Test-Path $menuRoot) {
-        Remove-Item -Recurse -Force $menuRoot
+    foreach ($key in @('SonyHifCopyJpg', 'SonyHifExportJpg')) {
+        $menuRoot = "HKLM:\SOFTWARE\Classes\SystemFileAssociations\$ext\shell\$key"
+        if (Test-Path $menuRoot) {
+            Remove-Item -Recurse -Force $menuRoot
+        }
     }
 }
 

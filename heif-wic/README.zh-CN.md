@@ -14,11 +14,23 @@
 - **格式匹配与优先级**：向 WIC `BitmapDecoders` 注册 `.hif`、`.heic`、`.heif` 后缀及 ISO BMFF `ftyp` 模式匹配（`ArbitrationPriority = 10`），同时严格排除 `avif`/`avis` 品牌，不抢占系统或第三方 AVIF 解码。
 - **高色准像素管线**：内部以 16-bit / `f32` 高精度解码；对 HLG 照片执行 **中性标准 ITU-R BT.2100/BT.2408 HLG OOTF（`gamma=1.05`，漫反射白 `0.75 → 1.00`）→ BT.2020 至 Display P3 色域转换 → 高于 `0.30` 的亮度驱动 C1 有理肩部压缩与恒色相色域映射（锚点 `0.70`）**，消除蓝天与橙黄树梢等互补色边界的白色抠图边与高光偏色，并通过零均值 **4×4 Bayer 有序抖动**量化至 `32bppBGRA`，消除 8-bit 蓝天断层。
 - **标准 ICC v4 嵌入**：内嵌通过 Windows WCS/D2D 校验的 **Display P3 ICC v4** 描述文件（完整 `desc`、`text`、`para` sRGB TRC 标签）。
-- **元数据与方向**：解析 `Exif` 块中的方向（Orientation）并通过 `IWICMetadataQueryReader` 暴露给系统，保证竖拍照片在资源管理器与照片应用中自动摆正。
+- **竖拍方向**在解码时直接应用到像素上。WIC 元数据接口将方向报告为 `1`，避免二次旋转。该接口仅支持方向查询。
 
-## 右键菜单快速导出 sRGB JPG（`heif_export.exe`）
+## 右键菜单快速复制 / 导出 sRGB JPG（`heif_export.exe`）
 
-安装完成后，对 `.hif` / `.heif` / `.heic` 文件右键（Windows 11 默认菜单下在 **「显示更多选项」** 或直接 **`Shift + 右键`**），即可看到 **「导出为 sRGB JPG」** 级联子菜单，内置 **2 × 3 = 6** 个预设：
+在资源管理器中右键单击 `.hif`、`.heif` 或 `.heic` 文件，Windows 11 用户可选择 **「显示更多选项」**（或直接 `Shift + 右键`）。`0.2.2+` 版本会提供以下两个级联子菜单（较早版本只有导出菜单）：
+
+### 1. 「复制为 JPG」（静默转码到剪贴板，适合直接粘贴到微信/QQ）
+
+- **原图 (100%)**：静默转为原始分辨率 sRGB JPG 并写入系统剪贴板
+- **小图 (长边 2560px)**：按长边上限 `2560px` 等比缩放（小图不放大）并写入系统剪贴板，体积更轻、适合即时发送
+
+特点：
+- **零目录污染**：临时文件保存在 `%TEMP%\CustomHeifWicClip\` 并自动清理过期批次，不会在原照片目录残留多余 JPG；
+- **多选粘贴**：选中多张 `.HIF` 后，会把临时 JPG 合并写入同一份剪贴板文件列表（`CF_HDROP`）。在支持粘贴文件的应用（如微信/QQ）中按 `Ctrl + V` 即可，最终以图片还是附件形式发送由接收应用决定；
+- 转换成功时无控制台黑框、无额外确认弹窗。
+
+### 2. 「导出为 sRGB JPG」（输出到原目录，内置 2 × 3 = 6 个预设）
 
 - **BT.2100 - 原图 (100%)** → `<原名>_bt2100.jpg`（标准保色相还原、暗部细节自然）
 - **BT.2100 - 50%** → `<原名>_bt2100_50.jpg`
@@ -28,12 +40,13 @@
 - **ACES Filmic - 25%** → `<原名>_aces_25.jpg`
 
 特性说明：
-- 全流程基于现有 Rust 解码静态库 + Windows WIC Fant 抗锯齿缩放与 JPEG 编码（`quality=92`），60MP 原图单张耗时约 **1.1～1.3 秒**，无控制台黑框闪烁；
-- 像素直接转换为标准 **sRGB** 色域并附带轻量 `sRGB IEC61966-2.1` ICC v4，发微信或在其他设备查看不偏色、不发灰；
+- 调用 Rust 解码静态库、Windows WIC Fant 抗锯齿缩放器与 WIC JPEG 编码器（默认 `quality=92`），无控制台黑框闪烁；
+- 像素转换至标准 **sRGB** 色域并附带轻量 `sRGB IEC61966-2.1` ICC v4 配置，便于跨设备分享；
 - 支持多选批量导出（内置互斥锁排队，避免多进程并发争抢内存与 CPU）；
 - 亦支持命令行调用：
   ```powershell
-  "C:\Program Files\CustomHeifWic\heif_export.exe" --tonemap aces --scale 50 --quality 92 "DSC06556.HIF"
+  & "C:\Program Files\CustomHeifWic\heif_export.exe" --tonemap aces --scale 50 --quality 92 "DSC06556.HIF"
+  & "C:\Program Files\CustomHeifWic\heif_export.exe" --clipboard --tonemap bt2100 --max-edge 2560 "DSC06556.HIF"
   ```
 
 ## 安装与卸载

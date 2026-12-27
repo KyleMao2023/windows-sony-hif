@@ -26,6 +26,8 @@ sdk/
 *.AVIF
 *.png
 *.jpg
+!assets/images/*.png
+!assets/images/*.jpg
 *.log
 
 # OS / Editor

@@ -51,7 +51,7 @@ if (-not $SkipContextMenu -and (Test-Path $destExport)) {
     if ($LASTEXITCODE -ne 0) {
         throw "heif_export.exe --register-menu failed with exit code $LASTEXITCODE"
     }
-    Write-Host "Registered Explorer context menu (6 export presets) for .hif / .heif / .heic" -ForegroundColor Green
+    Write-Host "Registered Explorer context menus (copy as JPG + 6 export presets) for .hif / .heif / .heic" -ForegroundColor Green
 }
 
 $verifyExe = @(

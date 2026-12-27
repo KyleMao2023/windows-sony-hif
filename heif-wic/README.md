@@ -14,11 +14,23 @@ A lightweight Windows Imaging Component (WIC) COM decoder (`heif_wic.dll`) power
 - **Format Matching & Priority**: Registers `.hif`, `.heic`, `.heif` container patterns (`ftyp` + `heic`/`heix`/`mif1`/`msf1`...) with `ArbitrationPriority = 10` (`HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\...` + WIC `BitmapDecoders` registration), while strictly rejecting `avif`/`avis` brands so stock AVIF decoders remain unaffected.
 - **Pixel Output**: Decodes internally in 16-bit / `f32` precision, applies **neutral ITU-R BT.2100/BT.2408 HLG OOTF (`gamma=1.05`, diffuse white `0.75 → 1.00`) → BT.2020-to-Display P3 gamut transform → target-luminance C1 rational shoulder above `0.30` with constant-hue gamut projection (`anchor=0.70`)** to eliminate both per-channel hue shifts and `max(R,G,B)` complementary-color border halos, and converts to `32bppBGRA` with a zero-mean **4×4 Bayer ordered dither** to eliminate 8-bit sky banding.
 - **Color Profile**: Embeds a spec-compliant ICC v4 **Display P3** profile (`desc` + `text` + `para` sRGB TRC), passing Windows WIC/WCS/Direct2D color-management verification.
-- **Metadata**: Parses EXIF TIFF/Orientation from `Exif` items and exposes them via `IWICMetadataQueryReader` so portrait photos rotate automatically in Explorer and Photos.
+- **Orientation** is applied to the pixels during decoding. The WIC metadata reader reports Orientation `1` to prevent a second rotation. It does not expose the complete EXIF block.
 
-## Right-Click Context Menu sRGB JPEG Exporter (`heif_export.exe`)
+## Right-Click Context Menu: Copy / Export sRGB JPEG (`heif_export.exe`)
 
-After installation, right-clicking any `.hif` / `.heif` / `.heic` file in Windows Explorer (under **"Show more options"** or **`Shift + Right-Click`** on Windows 11) shows a cascading **"导出为 sRGB JPG"** submenu with **2 × 3 = 6** presets:
+Right-click a `.hif`, `.heif` or `.heic` file in Explorer (on Windows 11, choose **Show more options** or **`Shift + Right-Click`**). Builds from `0.2.2` onward include both cascading submenus below (earlier builds offer export only):
+
+### 1. "复制为 JPG" (Silent Transcode to Clipboard for WeChat / QQ Paste)
+
+- **原图 (100%)**: Silently converts to full-resolution sRGB JPEG and places it on the clipboard
+- **小图 (长边 2560px)**: Downscales to a `2560px` long-edge cap (never upscales) and places it on the clipboard for fast sharing
+
+Highlights:
+- **Zero folder clutter**: Temporary JPEGs are written under `%TEMP%\CustomHeifWicClip\` with automatic cleanup of old batches;
+- **Multi-select coalescing**: Selecting multiple `.HIF` files merges temporary JPEGs into a single clipboard file list (`CF_HDROP`). Press `Ctrl + V` in any app that accepts pasted files (such as WeChat or QQ); how they are sent depends on the receiving app;
+- Successful conversions run silently with no console flash or confirmation dialog.
+
+### 2. "导出为 sRGB JPG" (Save Next to Source, 2 × 3 = 6 Presets)
 
 - **BT.2100 - 原图 (100%)** → `<name>_bt2100.jpg` (neutral hue-preserving BT.2100/BT.2408 look with open shadows)
 - **BT.2100 - 50%** → `<name>_bt2100_50.jpg`
@@ -28,12 +40,13 @@ After installation, right-clicking any `.hif` / `.heif` / `.heic` file in Window
 - **ACES Filmic - 25%** → `<name>_aces_25.jpg`
 
 Highlights:
-- Reuses the Rust static decoder + Windows WIC Fant downscaler & JPEG encoder (`quality=92`) with no console window flash (~1.1–1.3s per 60MP Sony `.HIF`);
-- Converts pixels to standard **sRGB** with an embedded `sRGB IEC61966-2.1` ICC v4 profile so chat apps and mobile viewers display accurate colors even if ICC is ignored;
+- Uses the Rust static decoder, Windows WIC Fant downscaler, and WIC JPEG encoder (default `quality=92`) with no console window flash;
+- Converts pixels to standard **sRGB** and embeds an `sRGB IEC61966-2.1` ICC v4 profile for sharing;
 - Serializes multi-file selections via a named mutex to avoid CPU/RAM spikes;
 - Also supports CLI invocation:
   ```powershell
-  "C:\Program Files\CustomHeifWic\heif_export.exe" --tonemap aces --scale 50 --quality 92 "DSC06556.HIF"
+  & "C:\Program Files\CustomHeifWic\heif_export.exe" --tonemap aces --scale 50 --quality 92 "DSC06556.HIF"
+  & "C:\Program Files\CustomHeifWic\heif_export.exe" --clipboard --tonemap bt2100 --max-edge 2560 "DSC06556.HIF"
   ```
 
 ## Installation & Uninstallation

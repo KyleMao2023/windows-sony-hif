@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <new>
@@ -39,7 +40,9 @@ void heif_wic_free(HeifWicDecoded* decoded);
 struct ExportOptions {
     uint32_t toneMap = HEIF_TONEMAP_BT2100;
     uint32_t scalePercent = 100;
+    uint32_t maxEdge = 0;
     float jpegQuality = 0.92f;
+    bool toClipboard = false;
     bool quiet = false;
     bool registerMenu = false;
     bool unregisterMenu = false;
@@ -174,10 +177,287 @@ static std::wstring BuildDefaultOutputPath(const std::wstring& inputPath, const 
 
     const WCHAR* tmTag = (opt.toneMap == HEIF_TONEMAP_ACES_FILMIC) ? L"_aces" : L"_bt2100";
     std::wstring scaleTag;
-    if (opt.scalePercent != 100) {
+    if (opt.maxEdge > 0) {
+        scaleTag = L"_" + std::to_wstring(opt.maxEdge) + L"px";
+    } else if (opt.scalePercent != 100) {
         scaleTag = L"_" + std::to_wstring(opt.scalePercent);
     }
     return base + tmTag + scaleTag + L".jpg";
+}
+
+static std::string WideToUtf8(const std::wstring& s) {
+    if (s.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), NULL, 0, NULL, NULL);
+    if (needed <= 0) return {};
+    std::string out((size_t)needed, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], needed, NULL, NULL);
+    return out;
+}
+
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), NULL, 0);
+    if (needed <= 0) return {};
+    std::wstring out((size_t)needed, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], needed);
+    return out;
+}
+
+static bool EnsureDirectoryExists(const std::wstring& path) {
+    if (CreateDirectoryW(path.c_str(), NULL)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static bool GetClipCacheRoot(std::wstring& rootOut, std::wstring& err) {
+    WCHAR rawTemp[MAX_PATH] = {};
+    DWORD n = GetTempPathW(MAX_PATH, rawTemp);
+    if (n == 0 || n >= MAX_PATH) {
+        err = L"无法获取系统临时目录。";
+        return false;
+    }
+    WCHAR longTemp[MAX_PATH] = {};
+    DWORD ln = GetLongPathNameW(rawTemp, longTemp, MAX_PATH);
+    std::wstring base = (ln > 0 && ln < MAX_PATH) ? std::wstring(longTemp) : std::wstring(rawTemp);
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    rootOut = base + L"\\CustomHeifWicClip";
+    if (!EnsureDirectoryExists(rootOut)) {
+        err = L"无法创建剪贴板缓存目录: " + rootOut;
+        return false;
+    }
+    return true;
+}
+
+static std::wstring BuildClipOutputPath(
+    const std::wstring& batchDir,
+    const std::wstring& inputPath,
+    std::vector<std::wstring>& usedNames)
+{
+    size_t slash = inputPath.find_last_of(L"\\/");
+    std::wstring fileName = (slash == std::wstring::npos) ? inputPath : inputPath.substr(slash + 1);
+    size_t dot = fileName.find_last_of(L'.');
+    std::wstring stem = (dot != std::wstring::npos && dot > 0) ? fileName.substr(0, dot) : fileName;
+    if (stem.empty()) stem = L"image";
+
+    auto isUsed = [&](const std::wstring& candidate) {
+        for (const auto& existing : usedNames) {
+            if (_wcsicmp(existing.c_str(), candidate.c_str()) == 0) return true;
+        }
+        return false;
+    };
+
+    std::wstring chosen = stem + L".jpg";
+    for (int idx = 2; isUsed(chosen); ++idx) {
+        chosen = stem + L"_" + std::to_wstring(idx) + L".jpg";
+    }
+    usedNames.push_back(chosen);
+    return batchDir + L"\\" + chosen;
+}
+
+static void RemoveBatchDirectory(const std::wstring& dirPath) {
+    WIN32_FIND_DATAW fd = {};
+    std::wstring pattern = dirPath + L"\\*";
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                std::wstring filePath = dirPath + L"\\" + fd.cFileName;
+                DeleteFileW(filePath.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryW(dirPath.c_str());
+}
+
+static void CleanupOldClipBatches(const std::wstring& clipRoot, const std::wstring& keepDir) {
+    struct BatchEntry {
+        std::wstring path;
+        ULONGLONG writeTime = 0;
+    };
+    std::vector<BatchEntry> entries;
+
+    FILETIME nowFt = {};
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER nowLi = {};
+    nowLi.LowPart = nowFt.dwLowDateTime;
+    nowLi.HighPart = nowFt.dwHighDateTime;
+    constexpr ULONGLONG kSixHours100ns = 6ULL * 3600ULL * 10000000ULL;
+
+    WIN32_FIND_DATAW fd = {};
+    std::wstring pattern = clipRoot + L"\\batch_*";
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+            std::wstring full = clipRoot + L"\\" + fd.cFileName;
+            if (_wcsicmp(full.c_str(), keepDir.c_str()) == 0) continue;
+            ULARGE_INTEGER wt = {};
+            wt.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            wt.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            entries.push_back({std::move(full), wt.QuadPart});
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const BatchEntry& a, const BatchEntry& b) {
+        return a.writeTime > b.writeTime;
+    });
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        bool tooOld = (nowLi.QuadPart > entries[i].writeTime) &&
+                      ((nowLi.QuadPart - entries[i].writeTime) > kSixHours100ns);
+        bool tooMany = (i >= 19);
+        if (tooOld || tooMany) {
+            RemoveBatchDirectory(entries[i].path);
+        }
+    }
+}
+
+static bool AppendQueueFile(const std::wstring& queuePath, const std::vector<std::wstring>& paths) {
+    HANDLE hFile = CreateFileW(
+        queuePath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    for (const auto& p : paths) {
+        std::string line = WideToUtf8(p);
+        if (line.empty()) continue;
+        line.push_back('\n');
+        DWORD written = 0;
+        if (!WriteFile(hFile, line.data(), (DWORD)line.size(), &written, NULL) || written != line.size()) {
+            ok = false;
+            break;
+        }
+    }
+    CloseHandle(hFile);
+    return ok;
+}
+
+static std::vector<std::wstring> DrainQueueFile(const std::wstring& queuePath) {
+    std::vector<std::wstring> result;
+    HANDLE hFile = CreateFileW(
+        queuePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return result;
+
+    std::string raw;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(hFile, buf, sizeof(buf), &got, NULL) && got > 0) {
+        raw.append(buf, got);
+    }
+    CloseHandle(hFile);
+    DeleteFileW(queuePath.c_str());
+
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t end = raw.find('\n', pos);
+        if (end == std::string::npos) end = raw.size();
+        std::string line = raw.substr(pos, end - pos);
+        pos = (end < raw.size()) ? (end + 1) : end;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) {
+            std::wstring w = Utf8ToWide(line);
+            if (!w.empty()) result.push_back(std::move(w));
+        }
+    }
+    return result;
+}
+
+static bool CopyFilesToClipboard(const std::vector<std::wstring>& paths, std::wstring& err) {
+    if (paths.empty()) {
+        err = L"没有可复制到剪贴板的 JPG 文件。";
+        return false;
+    }
+
+    size_t charCount = 1; // Final double-NUL terminator
+    for (const auto& p : paths) {
+        charCount += p.size() + 1;
+    }
+    size_t dropBytes = sizeof(DROPFILES) + charCount * sizeof(WCHAR);
+
+    HGLOBAL hDrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, dropBytes);
+    if (!hDrop) {
+        err = L"分配剪贴板内存失败。";
+        return false;
+    }
+    auto* df = static_cast<DROPFILES*>(GlobalLock(hDrop));
+    if (!df) {
+        GlobalFree(hDrop);
+        err = L"锁定剪贴板内存失败。";
+        return false;
+    }
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    WCHAR* dst = reinterpret_cast<WCHAR*>(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES));
+    for (const auto& p : paths) {
+        memcpy(dst, p.data(), p.size() * sizeof(WCHAR));
+        dst += p.size();
+        *dst++ = L'\0';
+    }
+    *dst = L'\0';
+    GlobalUnlock(hDrop);
+
+    UINT cfDropEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    HGLOBAL hEffect = NULL;
+    if (cfDropEffect != 0) {
+        hEffect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+        if (hEffect) {
+            auto* effectPtr = static_cast<DWORD*>(GlobalLock(hEffect));
+            if (effectPtr) {
+                *effectPtr = 1u; // DROPEFFECT_COPY
+                GlobalUnlock(hEffect);
+            } else {
+                GlobalFree(hEffect);
+                hEffect = NULL;
+            }
+        }
+    }
+
+    HWND hwnd = CreateWindowExW(
+        0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+
+    bool opened = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (OpenClipboard(hwnd)) {
+            opened = true;
+            break;
+        }
+        Sleep(25);
+    }
+    if (!opened) {
+        if (hwnd) DestroyWindow(hwnd);
+        if (hEffect) GlobalFree(hEffect);
+        GlobalFree(hDrop);
+        err = L"无法打开系统剪贴板（可能正被其他程序占用）。";
+        return false;
+    }
+
+    bool ok = false;
+    if (EmptyClipboard()) {
+        if (SetClipboardData(CF_HDROP, hDrop) != NULL) {
+            hDrop = NULL; // Ownership transferred to OS
+            if (cfDropEffect != 0 && hEffect != NULL) {
+                if (SetClipboardData(cfDropEffect, hEffect) != NULL) {
+                    hEffect = NULL; // Ownership transferred to OS
+                }
+            }
+            ok = true;
+        } else {
+            err = L"写入剪贴板文件列表失败。";
+        }
+    } else {
+        err = L"清空剪贴板失败。";
+    }
+
+    CloseClipboard();
+    if (hwnd) DestroyWindow(hwnd);
+    if (hEffect) GlobalFree(hEffect);
+    if (hDrop) GlobalFree(hDrop);
+    return ok;
 }
 
 static bool ExportOneFile(
@@ -185,6 +465,7 @@ static bool ExportOneFile(
     const std::wstring& inputPath,
     const std::wstring& outputPath,
     const ExportOptions& opt,
+    bool notifyShell,
     std::wstring& err)
 {
     std::vector<uint8_t> raw;
@@ -215,9 +496,23 @@ static bool ExportOneFile(
     IWICBitmapSource* encodeSource = srcBitmap;
     IWICBitmapScaler* scaler = NULL;
 
-    if (opt.scalePercent != 100) {
-        UINT dstW = (UINT)(((uint64_t)image.width * opt.scalePercent + 50) / 100);
-        UINT dstH = (UINT)(((uint64_t)image.height * opt.scalePercent + 50) / 100);
+    UINT dstW = image.width;
+    UINT dstH = image.height;
+    bool needScale = false;
+    if (opt.maxEdge > 0) {
+        UINT longEdge = (image.width >= image.height) ? image.width : image.height;
+        if (longEdge > opt.maxEdge) {
+            dstW = (UINT)(((uint64_t)image.width * opt.maxEdge + longEdge / 2) / longEdge);
+            dstH = (UINT)(((uint64_t)image.height * opt.maxEdge + longEdge / 2) / longEdge);
+            needScale = true;
+        }
+    } else if (opt.scalePercent != 100) {
+        dstW = (UINT)(((uint64_t)image.width * opt.scalePercent + 50) / 100);
+        dstH = (UINT)(((uint64_t)image.height * opt.scalePercent + 50) / 100);
+        needScale = true;
+    }
+
+    if (needScale) {
         if (dstW == 0) dstW = 1;
         if (dstH == 0) dstH = 1;
 
@@ -307,7 +602,9 @@ static bool ExportOneFile(
         return false;
     }
 
-    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, outputPath.c_str(), NULL);
+    if (notifyShell) {
+        SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, outputPath.c_str(), NULL);
+    }
     return true;
 }
 
@@ -334,6 +631,14 @@ static bool ParseArgs(int argc, LPWSTR* argv, ExportOptions& opt, std::wstring& 
                 return false;
             }
             opt.scalePercent = (uint32_t)s;
+        } else if (a == L"--max-edge" || a == L"-m") {
+            if (i + 1 >= argc) { err = L"缺少 --max-edge 参数。"; return false; }
+            int m = _wtoi(argv[++i]);
+            if (m < 256 || m > 16384) {
+                err = L"--max-edge 需在 256 到 16384 像素之间。";
+                return false;
+            }
+            opt.maxEdge = (uint32_t)m;
         } else if (a == L"--quality" || a == L"-q") {
             if (i + 1 >= argc) { err = L"缺少 --quality 参数。"; return false; }
             int q = _wtoi(argv[++i]);
@@ -343,6 +648,8 @@ static bool ParseArgs(int argc, LPWSTR* argv, ExportOptions& opt, std::wstring& 
         } else if (a == L"--output" || a == L"-o") {
             if (i + 1 >= argc) { err = L"缺少 --output 参数。"; return false; }
             opt.explicitOutput = argv[++i];
+        } else if (a == L"--clipboard" || a == L"-c") {
+            opt.toClipboard = true;
         } else if (a == L"--quiet") {
             opt.quiet = true;
         } else if (a == L"--register-menu") {
@@ -360,7 +667,11 @@ static bool ParseArgs(int argc, LPWSTR* argv, ExportOptions& opt, std::wstring& 
         return true;
     }
     if (opt.inputs.empty()) {
-        err = L"用法: heif_export.exe --tonemap <bt2100|aces> --scale <100|50|25> [--quality 92] [--output out.jpg] <file.HIF>";
+        err = L"用法: heif_export.exe [--clipboard] --tonemap <bt2100|aces> [--scale <100|50|25> | --max-edge <px>] [--quality 92] [--output out.jpg] <file.HIF>";
+        return false;
+    }
+    if (opt.toClipboard && !opt.explicitOutput.empty()) {
+        err = L"--clipboard 不能与 --output 同时使用。";
         return false;
     }
     if (!opt.explicitOutput.empty() && opt.inputs.size() > 1) {
@@ -392,7 +703,11 @@ static bool RegisterContextMenu(std::wstring& err) {
         const WCHAR* args;
         bool sepBefore;
     };
-    const MenuItemDef items[] = {
+    const MenuItemDef copyItems[] = {
+        { L"01_bt2100_100",  L"\u539F\u56FE (100%)",                   L"--clipboard --tonemap bt2100 --scale 100",     false },
+        { L"02_bt2100_2560", L"\u5C0F\u56FE (\u957F\u8FB9 2560px)",    L"--clipboard --tonemap bt2100 --max-edge 2560", false },
+    };
+    const MenuItemDef exportItems[] = {
         { L"01_bt2100_100", L"BT.2100 - \u539F\u56FE (100%)",    L"--tonemap bt2100 --scale 100", false },
         { L"02_bt2100_050", L"BT.2100 - 50%",                     L"--tonemap bt2100 --scale 50",  false },
         { L"03_bt2100_025", L"BT.2100 - 25%",                     L"--tonemap bt2100 --scale 25",  false },
@@ -400,10 +715,10 @@ static bool RegisterContextMenu(std::wstring& err) {
         { L"05_aces_050",   L"ACES Filmic - 50%",                 L"--tonemap aces --scale 50",    false },
         { L"06_aces_025",   L"ACES Filmic - 25%",                 L"--tonemap aces --scale 25",    false },
     };
-    const WCHAR* exts[] = { L".hif", L".heif", L".heic" };
 
-    for (const WCHAR* ext : exts) {
-        std::wstring rootPath = std::wstring(L"SOFTWARE\\Classes\\SystemFileAssociations\\") + ext + L"\\shell\\SonyHifExportJpg";
+    auto registerSubmenu = [&](const WCHAR* ext, const WCHAR* keyName, const WCHAR* verbLabel,
+                               const MenuItemDef* items, size_t itemCount) -> bool {
+        std::wstring rootPath = std::wstring(L"SOFTWARE\\Classes\\SystemFileAssociations\\") + ext + L"\\shell\\" + keyName;
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, rootPath.c_str());
 
         HKEY hRoot = NULL;
@@ -412,12 +727,13 @@ static bool RegisterContextMenu(std::wstring& err) {
             err = L"写入注册表失败（请使用管理员权限运行）。";
             return false;
         }
-        SetRegStr(hRoot, L"MUIVerb", L"\u5BFC\u51FA\u4E3A sRGB JPG");
+        SetRegStr(hRoot, L"MUIVerb", verbLabel);
         SetRegStr(hRoot, L"SubCommands", L"");
         SetRegStr(hRoot, L"Icon", L"imageres.dll,-72");
         RegCloseKey(hRoot);
 
-        for (const auto& it : items) {
+        for (size_t idx = 0; idx < itemCount; ++idx) {
+            const auto& it = items[idx];
             std::wstring itemPath = rootPath + L"\\shell\\" + it.key;
             std::wstring cmdPath = itemPath + L"\\command";
 
@@ -443,6 +759,19 @@ static bool RegisterContextMenu(std::wstring& err) {
             SetRegStr(hCmd, NULL, cmdLine.c_str());
             RegCloseKey(hCmd);
         }
+        return true;
+    };
+
+    const WCHAR* exts[] = { L".hif", L".heif", L".heic" };
+    for (const WCHAR* ext : exts) {
+        if (!registerSubmenu(ext, L"SonyHifCopyJpg", L"\u590D\u5236\u4E3A JPG",
+                             copyItems, sizeof(copyItems) / sizeof(copyItems[0]))) {
+            return false;
+        }
+        if (!registerSubmenu(ext, L"SonyHifExportJpg", L"\u5BFC\u51FA\u4E3A sRGB JPG",
+                             exportItems, sizeof(exportItems) / sizeof(exportItems[0]))) {
+            return false;
+        }
     }
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
@@ -451,12 +780,15 @@ static bool RegisterContextMenu(std::wstring& err) {
 
 static bool UnregisterContextMenu(std::wstring& err) {
     const WCHAR* exts[] = { L".hif", L".heif", L".heic" };
+    const WCHAR* keys[] = { L"SonyHifCopyJpg", L"SonyHifExportJpg" };
     for (const WCHAR* ext : exts) {
-        std::wstring rootPath = std::wstring(L"SOFTWARE\\Classes\\SystemFileAssociations\\") + ext + L"\\shell\\SonyHifExportJpg";
-        LSTATUS s = RegDeleteTreeW(HKEY_LOCAL_MACHINE, rootPath.c_str());
-        if (s != ERROR_SUCCESS && s != ERROR_FILE_NOT_FOUND) {
-            err = L"删除右键菜单注册表项失败（请使用管理员权限运行）。";
-            return false;
+        for (const WCHAR* key : keys) {
+            std::wstring rootPath = std::wstring(L"SOFTWARE\\Classes\\SystemFileAssociations\\") + ext + L"\\shell\\" + key;
+            LSTATUS s = RegDeleteTreeW(HKEY_LOCAL_MACHINE, rootPath.c_str());
+            if (s != ERROR_SUCCESS && s != ERROR_FILE_NOT_FOUND) {
+                err = L"删除右键菜单注册表项失败（请使用管理员权限运行）。";
+                return false;
+            }
         }
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
@@ -522,19 +854,140 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         return 4;
     }
 
-    // Serialize multi-select Explorer launches so Rayon worker pools do not thrash CPU/RAM.
-    MutexGuard lock(L"Local\\CustomHeifWicExportMutex");
-
     int failures = 0;
     std::wstring firstErr;
-    for (const auto& inputPath : opt.inputs) {
-        std::wstring outputPath = opt.explicitOutput.empty()
-            ? BuildDefaultOutputPath(inputPath, opt)
-            : opt.explicitOutput;
-        std::wstring oneErr;
-        if (!ExportOneFile(factory, inputPath, outputPath, opt, oneErr)) {
-            failures++;
-            if (firstErr.empty()) firstErr = oneErr;
+
+    if (opt.toClipboard) {
+        std::wstring clipRoot;
+        if (!GetClipCacheRoot(clipRoot, firstErr)) {
+            factory->Release();
+            CoUninitialize();
+            ReportError(firstErr, opt.quiet);
+            return 5;
+        }
+
+        int qInt = (int)(opt.jpegQuality * 100.0f + 0.5f);
+        std::wstring batchKey = L"t" + std::to_wstring(opt.toneMap) +
+            L"_s" + std::to_wstring(opt.scalePercent) +
+            L"_m" + std::to_wstring(opt.maxEdge) +
+            L"_q" + std::to_wstring(qInt);
+        std::wstring queueMutexName = L"Local\\CustomHeifWicClipQueue_" + batchKey;
+        std::wstring leaderMutexName = L"Local\\CustomHeifWicClipLeader_" + batchKey;
+        std::wstring queueFilePath = clipRoot + L"\\queue_" + batchKey + L".txt";
+
+        HANDLE hLeader = NULL;
+        bool isLeader = false;
+        {
+            MutexGuard qLock(queueMutexName.c_str());
+            hLeader = CreateMutexW(NULL, FALSE, leaderMutexName.c_str());
+            if (hLeader) {
+                DWORD wr = WaitForSingleObject(hLeader, 0);
+                if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+                    isLeader = true;
+                    DeleteFileW(queueFilePath.c_str());
+                } else {
+                    AppendQueueFile(queueFilePath, opt.inputs);
+                }
+            } else {
+                isLeader = true;
+            }
+        }
+
+        if (!isLeader) {
+            if (hLeader) CloseHandle(hLeader);
+            factory->Release();
+            CoUninitialize();
+            return 0;
+        }
+
+        std::wstring batchDir = clipRoot + L"\\batch_" +
+            std::to_wstring(GetTickCount64()) + L"_" +
+            std::to_wstring(GetCurrentProcessId());
+        if (!EnsureDirectoryExists(batchDir)) {
+            if (hLeader) {
+                ReleaseMutex(hLeader);
+                CloseHandle(hLeader);
+            }
+            factory->Release();
+            CoUninitialize();
+            ReportError(L"无法创建临时批次目录: " + batchDir, opt.quiet);
+            return 5;
+        }
+
+        std::vector<std::wstring> worklist = opt.inputs;
+        std::vector<std::wstring> usedNames;
+        std::vector<std::wstring> outputs;
+        size_t idx = 0;
+        ULONGLONG lastActivityTick = GetTickCount64();
+
+        while (true) {
+            while (idx < worklist.size()) {
+                std::wstring outPath = BuildClipOutputPath(batchDir, worklist[idx], usedNames);
+                std::wstring oneErr;
+                bool exported = false;
+                {
+                    MutexGuard exportLock(L"Local\\CustomHeifWicExportMutex");
+                    exported = ExportOneFile(factory, worklist[idx], outPath, opt, false, oneErr);
+                }
+                if (exported) {
+                    outputs.push_back(std::move(outPath));
+                } else {
+                    failures++;
+                    if (firstErr.empty()) firstErr = oneErr;
+                }
+                idx++;
+            }
+
+            DWORD sleepMs = 0;
+            bool done = false;
+            {
+                MutexGuard qLock(queueMutexName.c_str());
+                std::vector<std::wstring> more = DrainQueueFile(queueFilePath);
+                if (!more.empty()) {
+                    for (auto& p : more) worklist.push_back(std::move(p));
+                    lastActivityTick = GetTickCount64();
+                } else {
+                    ULONGLONG now = GetTickCount64();
+                    constexpr ULONGLONG kSettleMs = 180;
+                    if (now >= lastActivityTick && (now - lastActivityTick) < kSettleMs) {
+                        sleepMs = (DWORD)(kSettleMs - (now - lastActivityTick));
+                    } else {
+                        if (hLeader) {
+                            ReleaseMutex(hLeader);
+                            CloseHandle(hLeader);
+                            hLeader = NULL;
+                        }
+                        done = true;
+                    }
+                }
+            }
+            if (done) break;
+            if (sleepMs > 0) Sleep(sleepMs);
+        }
+
+        if (!outputs.empty()) {
+            std::wstring clipErr;
+            if (!CopyFilesToClipboard(outputs, clipErr)) {
+                failures++;
+                if (firstErr.empty()) firstErr = clipErr;
+            }
+        } else {
+            RemoveBatchDirectory(batchDir);
+        }
+        CleanupOldClipBatches(clipRoot, batchDir);
+    } else {
+        // Serialize multi-select Explorer launches so Rayon worker pools do not thrash CPU/RAM.
+        MutexGuard lock(L"Local\\CustomHeifWicExportMutex");
+
+        for (const auto& inputPath : opt.inputs) {
+            std::wstring outputPath = opt.explicitOutput.empty()
+                ? BuildDefaultOutputPath(inputPath, opt)
+                : opt.explicitOutput;
+            std::wstring oneErr;
+            if (!ExportOneFile(factory, inputPath, outputPath, opt, true, oneErr)) {
+                failures++;
+                if (firstErr.empty()) firstErr = oneErr;
+            }
         }
     }
 
